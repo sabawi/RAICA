@@ -23,6 +23,7 @@ from requests.adapters import HTTPAdapter
 from urllib3 import PoolManager
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.util.retry import Retry
 
 
 class PublicFetchRefused(Exception):
@@ -109,9 +110,15 @@ class _PublicAdapter(HTTPAdapter):
 
 
 def session(connect_retries=0):
+    """A session whose retries cover failed CONNECTIONS only (design §3). An HTTP answer is never retried and a site's
+    Retry-After is never slept on: an integer max_retries is urllib3's Retry(total=n), which honours Retry-After on
+    429/503 with no cap and outside the socket timeout -- one page stalled a search ~15 minutes (SI-122, 1.0.0.361)."""
     s = requests.Session()
     s.trust_env = False                      # no proxy variables: traffic cannot be routed around the checks
-    adapter = _PublicAdapter(max_retries=connect_retries)   # a refusal is not an OSError: never retried
+    n = int(connect_retries)
+    # Retry.from_int(n) (what requests built from the integer before) with only the answer-retry switched off.
+    retry = Retry(total=n, redirect=None, status=0, respect_retry_after_header=False)
+    adapter = _PublicAdapter(max_retries=retry)   # a refusal is not an OSError: never retried
     s.mount('http://', adapter)
     s.mount('https://', adapter)
     return s

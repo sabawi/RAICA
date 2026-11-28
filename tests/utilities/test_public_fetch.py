@@ -161,3 +161,42 @@ def test_lookup_website_paths_all_use_public_fetch():
                        'getattr(requests'):
             assert direct not in b, f'{name} still fetches directly with {direct}'
     assert 'check_url(url)' in body('lookup_website'), 'lookup_website does not refuse internal addresses up front'
+
+
+@pytest.mark.parametrize('status', [429, 503])
+def test_a_site_asking_to_wait_is_answered_at_once_never_slept_on(monkeypatch, status):
+    """SI-122 (1.0.0.361). A page answering 429/503 with Retry-After made urllib3 SLEEP for the site's value and retry
+    (an integer max_retries is Retry(total=n) with respect_retry_after_header=True; the socket timeout does not bound
+    the sleep). On prod, globalsources.com stalled @TechNews's search_web ~15 minutes three times in a day (NewX gave up
+    at 360 s and alerted "the AI bots cannot reach their model"). Prevents: any wait a site asks for; any retry of an
+    HTTP answer (only failed CONNECTIONS are retried, per the design). The answer comes back to the caller as it is."""
+    monkeypatch.setattr(pf, 'settings', lambda: {'max_redirects': 3, 'timeout_seconds': 5, 'connect_retries': 3})
+    monkeypatch.setattr(pf, '_is_public', lambda ip: True)
+    monkeypatch.setattr(pf, 'check_url', lambda url: None)
+    state = {'hits': 0}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            state['hits'] += 1
+            self.send_response(status)
+            self.send_header('Retry-After', '4')
+            self.send_header('Content-Length', '4')
+            self.end_headers()
+            self.wfile.write(b'slow')
+
+        def log_message(self, *a):
+            pass
+    srv = socketserver.TCPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    import time
+    try:
+        t0 = time.monotonic()
+        r = pf.get('http://127.0.0.1:%d/' % srv.server_address[1])
+        took = time.monotonic() - t0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert r.status_code == status
+    assert state['hits'] == 1, 'the answer was retried %d times' % (state['hits'] - 1)
+    assert took < 2, 'slept %.1fs on the site\'s Retry-After' % took
+    assert pf.session(3).get_adapter('https://example.org/').max_retries.total == 3   # connections still retried

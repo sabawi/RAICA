@@ -11,6 +11,23 @@ Priority: **P1** act now · **P2** investigate soon · **P3** watch / low-impact
 
 ## Open
 
+### SI-122 — One page answering 429 stalled a search ~15 minutes (Retry-After obeyed) — RESOLVED 1.0.0.361
+- **Seen (2026-11-23..28, prod):** NewX's "the AI bots cannot reach their model" / "can reach again" mail pairs, 8 in a
+  week, each matching ONE NewX call timing out at 360 s (13 of 15 timeouts @TechNews). RAICA was up throughout
+  (NRestarts=0, no OOM, /health answering).
+- **Cause (supported by 3/3 incidents in the log):** `@TechNews`'s `search_web` page fetch of a globalsources.com page
+  went silent ~15 minutes each time (e.g. 01:31:07 -> 01:46:11 UTC 11-28), then logged `429 Too Many Requests` and
+  dropped the source; a 429 from another site without a long wait was dropped at once. `public_fetch.session` passed
+  an integer `max_retries`, i.e. urllib3 `Retry(total=3)` with `respect_retry_after_header=True`: on 429/503 with
+  Retry-After it SLEEPS the site's value (no cap; the socket timeout does not bound it) and retries. Verified against
+  urllib3 2.5.0 (prod's version). Not captured: the site's actual Retry-After value (it now answers our probe 403).
+- **Resolved (1.0.0.361, owner: "build both fixes"):** retries cover failed connections/reads only; `status=0`,
+  `respect_retry_after_header=False`; otherwise identical to the old `Retry.from_int(3)`. Test
+  `test_a_site_asking_to_wait_is_answered_at_once_never_slept_on` (429 and 503 with Retry-After: one hit, <2 s) FAILS on
+  1.0.0.360 (4 hits, ~12 s). NewX 1.0.0.705 separately stops calling one timed-out call an outage.
+- **Swept:** `http_helpers.get_persistent_sync_session` also builds `max_retries=3`, but its sync helpers have no
+  caller (only the async `pooled_*` helpers are used) — left as is, noted here.
+
 ### SI-121 — Code blocks lose their line breaks and indentation in documents  [P3 — RESOLVED 1.0.0.360, 2026-11-16]
 - **Seen (fixing SI-120):** `html_generator._clean_html_content` unwraps every `<pre>` and `<code>`. Code that the
   markdown library renders inside `<div class="highlight"><pre>` therefore loses `<pre>`, and HTML collapses its

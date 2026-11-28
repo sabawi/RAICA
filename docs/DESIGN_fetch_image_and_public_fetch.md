@@ -102,6 +102,9 @@ Moved to `public_fetch`: `search_web` page extraction (a refusal is a failed fet
 `get_news_summaries`' feed reader, and `research/link_liveness.py` (a cited non-public address is never requested and
 is dropped; a host that does not resolve — `HostUnresolved` — is kept, as any network failure is). The pooled session
 they used retried failed connections 3 times; `public_fetch.connect_retries` keeps that (a refusal is never retried).
+An HTTP answer is never retried and a site's `Retry-After` is never slept on (1.0.0.361, SI-122): the integer retry
+count had become urllib3's `Retry(total=n)`, which sleeps for whatever a 429/503 asks, uncapped and outside the socket
+timeout. A page answering 429 now comes straight back to its caller, like any other 4xx.
 `lookup_website_old` (unreferenced) was removed.
 
 Checked and left alone, because the address is configured, not chosen by a model or a page: the data-chart adapters
