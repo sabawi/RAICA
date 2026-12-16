@@ -101,6 +101,7 @@ llm:
       timeout: 600
       temperature: 0.1
       max_tokens: 8192
+      context_window_size: 200000
       stream: true
   providers:
     ollama:
@@ -253,6 +254,7 @@ arbitrator:
     timeout: 600
     temperature: 0.1
     max_tokens: 4096
+    context_window_size: 200000
     stream: true
 optimization:
   enabled: true
@@ -584,7 +586,7 @@ deep_research:
       min_body_chars: 200
     decompose_max_tokens: 4000
     verification:
-      max_tokens: 32000
+      max_tokens: 65536
       enabled: true
       min_corroborating_sources: 2
       evidence_token_budget: 87000
@@ -636,6 +638,7 @@ deep_research:
       # back to its check.
       dispatch_timeout_seconds: 180
       assess_max_tokens: 4000
+      paper_search_max_concurrent: 3
     sources:
       allowed:
       - search_web
@@ -670,7 +673,7 @@ deep_research:
       - comprehensive_stock_analyzer
       - get_stock_and_company_data
       priority_budget_ceiling: 0.7
-      max_answer_tokens: 32000
+      max_answer_tokens: 65536
       enumeration_two_pass: true
       chart_completeness:
         enabled: true

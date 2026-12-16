@@ -456,9 +456,19 @@ class ModelAliasManager:
             }
         }
 
-        # Add context_window_size if present
+        # Add context_window_size if present; otherwise preserve the role's existing value
+        # so switching aliases never silently drops num_ctx back to base.py's 8192 fallback.
         if "context_window_size" in alias_config:
             new_config["config"]["context_window_size"] = alias_config["context_window_size"]
+        else:
+            existing_role_cfg = (
+                llm_config.get("llm", {}).get(role, {})
+                if role in ("primary", "tool_calling")
+                else llm_config.get(role, {})
+            )
+            existing_ctx = (existing_role_cfg.get("config") or {}).get("context_window_size")
+            if existing_ctx is not None:
+                new_config["config"]["context_window_size"] = existing_ctx
 
         # Add provider-specific settings
         if alias_config["provider"] in ["openai", "openrouter", "qwen", "deepinfra"]:

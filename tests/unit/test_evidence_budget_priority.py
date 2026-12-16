@@ -105,7 +105,7 @@ def test_verification_settings_are_reachable_where_the_code_reads_them():
     """
     e = _cfg()
     v = e.get("verification") or {}
-    assert v.get("max_tokens") == 32000, "the stranded 24000 must NOT supersede the engine 32000"
+    assert int(v.get("max_tokens") or 0) >= 32000, "the stranded 24000 must NOT supersede the engine verification cap (>= 32000)"
     assert v.get("evidence_token_budget") == 87000
     assert v.get("min_corroborating_sources") == 2
     assert v.get("enabled") is True

@@ -11,6 +11,54 @@ Priority: **P1** act now · **P2** investigate soon · **P3** watch / low-impact
 
 ## Open
 
+### SI-127 — Deep Research verifier splits dense multi-entity numeric tables into 500+ atomic cell-claims [P3 — WATCH]
+- **Seen (2026-12-16, local 5-stock DR on `deepseek-v4.1-flash:1214-cloud`):** On a 69.5K-char 5-stock financial report,
+  `research/synthesis.py:verify()` obeyed *"be EXHAUSTIVE, not selective"* literally per table cell, emitting 555 atomic
+  claim JSON objects (206.5K chars, 146.5s) and hitting even the raised `65536` cap (`done_reason=length`). `_salvage_claim_objects`
+  cleanly salvaged all 555 (`555/555 supported`), and the posted `@Ask` reply with 20/20 inline charts was unaffected.
+- **Next:** Consider instructing the verifier prompt to group per-entity tabular rows rather than emitting one JSON object per table cell.
+
+### SI-126 — Concurrent `published_papers_search` and news-category LLM calls trigger Ollama/academic 429 storms — RESOLVED 1.0.0.362
+- **Seen (2026-12-16, local GR+QM & Economic DRs):** In `_dr_dispatch`, `_dr_paper_sources["v"] == "__unset__"` checked
+  before `await _judge_paper_corpora(...)` with no lock, so 16 concurrent `published_papers_search` tasks all saw `"__unset__"`
+  and fired 16 identical `prompt_len=1216` Ollama requests in the same second (11–32 HTTP 429s). Similarly,
+  `_select_news_categories_llm` had an unlocked cache and unbounded concurrency, and unbounded parallel `published_papers_search`
+  fanned out simultaneous bursts against OpenAlex/Semantic Scholar/Crossref.
+- **Resolved (1.0.0.362):** Added `_SingleFlightPaperJudge` (`asyncio.Lock` + `think=False`), config-driven
+  `deep_research.engine.loop.paper_search_max_concurrent: 3` semaphore, and per-event-loop single-flight locking +
+  `Semaphore(2)` + 512-entry cache cap + `think=False` in `_select_news_categories_llm`. Verified via Tier-0
+  `test_si126_single_flight_paper_judge_and_news_category_concurrency` (16 concurrent callers → 1 LLM call; peak concurrency ≤ 2).
+
+### SI-125 — OpenWebUI background title/tag meta-tasks trigger duplicate full Deep Research pipelines — RESOLVED 1.0.0.362
+- **Seen (2026-12-16, local OpenWebUI DR testing, 3/3 repro):** OpenWebUI's concurrent `### Task: Generate a concise title`
+  request embeds the user's `"Do a deep research..."` / `"deep dive..."` prompt inside `<chat_history>`. Because the Deep Research
+  gate ran ~400 lines before `is_meta_task`, every DR chat spawned a duplicate parallel full DR pipeline (113–297s wasted + 429 storms).
+- **Resolved (1.0.0.362):** Extracted shared `_is_openwebui_meta_task()` (matching legacy OpenWebUI phrases plus the structural
+  `### Task:` + `<chat_history>` envelope) and evaluated it BEFORE the DR gate (`_dr_on = tools_in_use and not is_meta_task ...`),
+  with defense-in-depth calibration + `think=False` in `research/gate.py`. Live proof on `:5000`: OpenWebUI title task wrapping a
+  DR prompt dropped from `297.4s` → `2.19s` (`0` DR gate calls). Tier-0 gate: `test_si125_meta_task_detection_and_pre_dr_gate_ordering`.
+
+### SI-124 — Ollama `thinking` re-inlined as `<think>` leaks into stream/parsers/context; shared `_thinking_started` race; `param_map` & coding_agent SDK think gaps — RESOLVED 1.0.0.362
+- **Seen (2026-12-16, 4-way 1214-cloud vs 1017-cloud smoke):** `OllamaProvider.generate_stream` wrapped `data['thinking']` in
+  `<think>...</think>` and yielded it into RAICA's response stream/context (polluting JSON parsers like `extract_json_object`),
+  used a shared instance attribute `self._thinking_started` across concurrent streams, bypassed `param_map` (`max_tokens` ignored),
+  and lacked `_ollama_think_value` level normalization (`xhigh -> max`) and `coding_agent` SDK `bool` coercion.
+- **Resolved (1.0.0.362):** De-inlined `data['thinking']` in `llm_providers/ollama.py` (logged locally as hidden char count, never
+  yielded), removed `self._thinking_started`, wired `param_map.apply_to_payload` + `_warn_if_truncated` into `generate_stream`,
+  normalized Ollama think levels in `llm_providers/param_map.py`, stripped `<think>`/`<thinking>`/`<reasoning>` in
+  `research/engine.py:extract_json_object`, and coerced string think levels to `bool` in `agents/coding_agent/llm_client.py`.
+  Verified via Tier-0 concurrent `think=True` & `think="xhigh"` tests plus live Ollama Cloud `1214-cloud` proof (`think=True`,
+  `"high"`, `"xhigh"` — 0 leaks, clean JSON parse).
+
+### SI-123 — `sandboxed_executor` greedy placeholder regex destroys real multi-link reports and silently drops `.html` — RESOLVED 1.0.0.362
+- **Seen (2026-12-16, `S2_dr_delivery` smoke):** Greedy `\[.*complete.*content.*\]` regex matched across `[Title](URL)` Markdown
+  links in real 115KB+ DR reports, misclassifying real content as a placeholder stub, deferring `.html` (silently skipping creation),
+  and substituting generic boilerplate into `.pdf`.
+- **Resolved (1.0.0.362):** Added `_authoritative_content` bypass, `< 500`-char stub bound, and anchored single-token `fullmatch`
+  placeholder patterns in `user_tools/sandboxed_executor.py`; updated `_deliver_document` in `fastapi_server_complete.py` to pass
+  `_authoritative_content=True` and never treat `deferred=True` as created. Verified via Tier-0 `test_si123_*` and live `S2_dr_delivery`
+  (`attachment_count=2`, `238.7 KB` PDF + `158.9 KB` HTML, real content intact).
+
 ### SI-122 — One page answering 429 stalled a search ~15 minutes (Retry-After obeyed) — RESOLVED 1.0.0.361
 - **Seen (2026-11-23..28, prod):** NewX's "the AI bots cannot reach their model" / "can reach again" mail pairs, 8 in a
   week, each matching ONE NewX call timing out at 360 s (13 of 15 timeouts @TechNews). RAICA was up throughout

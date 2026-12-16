@@ -95,12 +95,9 @@ class OllamaProvider(LLMProvider):
             **kwargs: Additional parameters (temperature, max_tokens, etc.)
 
         Yields:
-            str: Response chunks
+            str: Response chunks (Ollama's separate `thinking` channel is kept out of the
+            content stream and logged only — SI-124 / parity with OpenAIProvider)
         """
-        # Initialize state variables for thinking/response formatting
-        self._thinking_started = False
-        self._response_started = False
-
         session = await self._get_session()
 
         # Extract system prompt from kwargs if provided
@@ -110,23 +107,30 @@ class OllamaProvider(LLMProvider):
             "model": model,
             "prompt": prompt,
             "stream": True,
-            "think": kwargs.get('think', self.config.get('think', False)),
             "options": {
                 "temperature": kwargs.get('temperature', self.get_temperature()),
-                "num_ctx": kwargs.get('context_window_size', self.get_context_window_size()),
-                "num_predict": kwargs.get('num_predict', self.get_num_predict())
             }
         }
+        # Place think / num_ctx / num_predict via the shared translation table so
+        # generate_stream honors `max_tokens` as well as `num_predict` and normalizes
+        # `think` levels (bool | low | medium | high | max | xhigh->max) identically to generate_tools.
+        param_map.apply_to_payload(self.PROVIDER_TYPE, payload,
+                                   self._wire_params(kwargs),
+                                   where='ollama.generate_stream')
 
         # Add system prompt to payload if provided (critical for instruction following)
         if system_prompt:
             payload["system"] = system_prompt
             logger.info(f"📋 System prompt included ({len(system_prompt)} chars)")
 
-        think_enabled = payload.get('think', False)
-        think_status = "🧠 THINK ON" if think_enabled else "⚡ THINK OFF"
+        think_val = payload.get('think', False)
+        think_status = f"🧠 THINK ON ({think_val})" if think_val else "⚡ THINK OFF"
         system_status = f"📋 SYSTEM PROMPT: {len(system_prompt)} chars" if system_prompt else "⚠️ NO SYSTEM PROMPT"
         logger.info(f"🦙 Ollama streaming request: model={model}, prompt_len={len(prompt)}, num_ctx={payload['options']['num_ctx']}, num_predict={payload['options']['num_predict']}, {think_status}, {system_status}")
+
+        thinking_chars = 0
+        response_chars = 0
+        done_reason = None
 
         try:
             async with session.post(
@@ -145,34 +149,34 @@ class OllamaProvider(LLMProvider):
                         try:
                             data = json.loads(line.decode('utf-8'))
 
-                            # Yield content with proper Open-WebUI thinking tags
-                            if 'thinking' in data and data['thinking']:
-                                # Wrap thinking content in Open-WebUI compatible <think> tags
-                                thinking_content = data['thinking']
-                                if hasattr(self, '_thinking_started') and not self._thinking_started:
-                                    yield '<think>\n'
-                                    self._thinking_started = True
-                                yield thinking_content
+                            # SI-124: Keep Ollama's separate `thinking` channel OUT of RAICA's
+                            # content stream, downstream prompts, JSON parsers, and conversation
+                            # context (parity with OpenAIProvider ignoring `reasoning_content`).
+                            # Per-call local counters also eliminate the old `self._thinking_started`
+                            # race across concurrent async streams.
+                            if data.get('thinking'):
+                                thinking_chars += len(data['thinking'])
 
-                            if 'response' in data and data['response']:
-                                # Close thinking section if it was open
-                                if hasattr(self, '_thinking_started') and self._thinking_started:
-                                    yield '\n</think>\n\n'
-                                    self._thinking_started = False
-                                    self._response_started = True
-                                # Yield response content exactly as received (preserve all whitespace)
+                            if data.get('response'):
                                 response_content = data['response']
+                                response_chars += len(response_content)
                                 yield response_content
 
                             if data.get('done', False):
+                                done_reason = data.get('done_reason')
                                 break
                         except json.JSONDecodeError:
                             logger.warning(f"⚠️ Invalid JSON from Ollama: {line}")
                             continue
 
-                # Close thinking section if still open at the end
-                if hasattr(self, '_thinking_started') and self._thinking_started:
-                    yield '\n</think>\n\n'
+                self._warn_if_truncated(
+                    done_reason, model, 'generate_stream',
+                    payload['options'].get('num_predict'))
+                if thinking_chars > 0:
+                    logger.info(
+                        f"🧠 Ollama thinking hidden (excluded from stream/context): "
+                        f"{thinking_chars} chars (response={response_chars} chars, done_reason={done_reason})"
+                    )
 
         except asyncio.TimeoutError:
             logger.error("⏰ Ollama request timeout")

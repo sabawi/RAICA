@@ -118,3 +118,70 @@ def test_shipped_config_covers_the_observed_production_peak():
         f"arbitrator max_tokens={cap} leaves no headroom; batch size is unbounded "
         "in code (fastapi_server_complete.py:5293)"
     )
+
+
+def test_shipped_defaults_and_live_config_set_context_window_for_arbitrator_and_tool_calling():
+    """Both arbitrator and tool_calling must declare context_window_size (never fall back to 8192).
+
+    Tool calling sends ~28K-80K tokens (37 tool schemas + round-2 tool outputs) and the
+    arbitrator receives up to the full Primary LLM response (generate_arbitrator_parameters)
+    plus a 13.8K-char schema prompt. Leaving context_window_size unset caused OllamaProvider
+    to send num_ctx=8192 via base.py's fallback.
+    """
+    for path in ("config/llm_config.defaults.yaml", "config/llm_config.yaml"):
+        with open(path) as fh:
+            cfg = yaml.safe_load(fh)
+        arb_ctx = cfg["arbitrator"]["config"].get("context_window_size")
+        tool_ctx = cfg["llm"]["tool_calling"]["config"].get("context_window_size")
+        assert isinstance(arb_ctx, int) and arb_ctx >= 65536, (
+            f"{path}: arbitrator.config.context_window_size={arb_ctx!r} (must be >= 65536, not 8192 fallback)"
+        )
+        assert isinstance(tool_ctx, int) and tool_ctx >= 65536, (
+            f"{path}: llm.tool_calling.config.context_window_size={tool_ctx!r} (must be >= 65536, not 8192 fallback)"
+        )
+
+
+def test_manager_inherits_primary_context_window_when_lane_omits_it(monkeypatch):
+    """If a secondary lane on the same provider omits context_window_size, inherit primary's
+    instead of plummeting to 8192; explicit lane values must still win."""
+    from llm_providers import manager as mgr_mod
+
+    fake_cfg = {
+        "llm": {
+            "primary": {"type": "ollama", "config": {"model": "m:cloud", "context_window_size": 200000}},
+            "tool_calling": {"type": "ollama", "config": {"model": "m:cloud", "max_tokens": 8192}},
+            "providers": {"ollama": {"base_url": "http://127.0.0.1:11434"}},
+        },
+        "arbitrator": {
+            "enabled": True,
+            "type": "ollama",
+            "config": {"model": "m:cloud", "max_tokens": 4096},
+        },
+    }
+
+    monkeypatch.setattr(mgr_mod.config_loader, "load_config", lambda: fake_cfg)
+    monkeypatch.setattr(mgr_mod.config_loader, "get_llm_config", lambda lane: dict(fake_cfg["llm"][lane]))
+
+    seen = {}
+
+    async def _fake_create(self, name, cfg):
+        seen[name] = dict(cfg.get("config") or {})
+        p = MagicMock()
+        p.get_provider_info.return_value = {"name": name}
+        return p
+
+    monkeypatch.setattr(LLMManager, "_create_provider", _fake_create)
+
+    mgr = LLMManager()
+    asyncio.run(mgr.initialize())
+    assert seen["tool_calling"]["context_window_size"] == 200000
+    assert seen["arbitrator"]["context_window_size"] == 200000
+    # Must not mutate the source config dict in place
+    assert "context_window_size" not in fake_cfg["arbitrator"]["config"]
+
+    # Explicit lane override must win over primary
+    fake_cfg["arbitrator"]["config"]["context_window_size"] = 65536
+    seen.clear()
+    mgr2 = LLMManager()
+    asyncio.run(mgr2.initialize())
+    assert seen["arbitrator"]["context_window_size"] == 65536

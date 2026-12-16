@@ -85,6 +85,27 @@ class Unsupported:
 Spec = Union[Wire, Unsupported]
 
 
+def _ollama_think_value(v: Any) -> Any:
+    """Normalize Ollama's native `think` parameter.
+
+    Ollama accepts bool (`true`/`false`) or effort levels (`"low"`, `"medium"`, `"high"`, `"max"`),
+    and rejects `"xhigh"` with HTTP 400. Map `"xhigh"` -> `"max"` and disable aliases -> `False`.
+    """
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        low = v.strip().lower()
+        if low in ("", "false", "0", "no", "off", "none", "disable", "disabled"):
+            return False
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("low", "medium", "high", "max"):
+            return low
+        if low == "xhigh":
+            return "max"
+    return bool(v)
+
+
 # --------------------------------------------------------------------------- the table
 # Keyed by provider TYPE (llm_config.yaml `type:`), not by vendor: `openai` covers every
 # OpenAI-compatible endpoint (DeepInfra, OpenRouter, Ollama's own /v1 proxy, OpenAI).
@@ -94,8 +115,8 @@ PROVIDER_PARAMS: Dict[str, Dict[str, Spec]] = {
                                   note="Ollama's name for the output cap"),
         "context_window_size": Wire(("options", "num_ctx"),
                                     note="client-side context knob; genuinely settable here"),
-        "reasoning_enabled": Wire(("think",), bool,
-                                  note="native top-level thinking switch"),
+        "reasoning_enabled": Wire(("think",), _ollama_think_value,
+                                  note="native top-level thinking switch (bool or low|medium|high|max)"),
     },
     "openai": {
         "max_output_tokens": Wire(("max_tokens",)),

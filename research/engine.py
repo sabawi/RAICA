@@ -89,11 +89,17 @@ def set_retry_notice_callback(cb) -> None:
 
 def extract_json_object(text: str) -> Dict[str, Any]:
     """
-    Parse a JSON object from an LLM response (handles markdown fences and surrounding prose).
+    Parse a JSON object from an LLM response (handles markdown fences, inline think tags, and surrounding prose).
 
     Structural parsing only — extracts JSON the LLM emitted; does not interpret meaning.
     """
     s = (text or "").strip()
+    # Defense-in-depth (SI-124): strip any inline <think>/<thinking>/<reasoning> blocks
+    # before scanning for `{...}`, so braces inside chain-of-thought prose cannot break JSON extraction.
+    s = re.sub(r'<(?:think|thinking|reasoning)>[\s\S]*?</(?:think|thinking|reasoning)>', '', s, flags=re.IGNORECASE).strip()
+    if s.lower().startswith(('<think>', '<thinking>', '<reasoning>')):
+        # Unclosed thinking block (truncated mid-thought): nothing valid follows it.
+        s = ""
     if s.startswith("```json"):
         s = s[7:]
     elif s.startswith("```"):

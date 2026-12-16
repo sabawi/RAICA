@@ -352,30 +352,40 @@ class SandboxedExecutorTool(BaseUserTool):
                 "aapl" in filename
             ]
             
+            # Authoritative post-LLM / Deep Research delivery content must never be
+            # mistaken for a placeholder stub or replaced with canned boilerplate (SI-123).
+            if kwargs.get("_authoritative_content"):
+                return None
+
             # Check if this is likely a report creation but NO content provided
             content_provided = kwargs.get("content", "")
+            stripped = content_provided.strip() if isinstance(content_provided, str) else ""
 
-            # ✅ FIX: Detect placeholder/description content that GPT-4o-mini sometimes generates
+            # ✅ FIX (SI-123): Detect short placeholder/description stubs that weak tool-calling models
+            # sometimes emit instead of real content. Never run greedy unanchored regexes across real
+            # multi-KB documents — a 115KB Deep Research report with [Title](URL) citations tripped
+            # `r'\[.*comprehensive.*report.*\]'` across a line, silently skipping .html creation and
+            # replacing the .pdf with canned stock-analysis boilerplate.
             placeholder_patterns = [
-                r'\[.*complete.*html.*formatted.*content.*\]',  # [Complete HTML formatted content...]
-                r'\[.*comprehensive.*report.*\]',  # [Comprehensive report...]
-                r'\[.*detailed.*analysis.*\]',  # [Detailed analysis...]
-                r'{{.*}}',  # {{PLACEHOLDER}} style
-                r'<.*placeholder.*>',  # <placeholder> style
+                r'\[[^\]]*complete[^\]]*html[^\]]*formatted[^\]]*content[^\]]*\]',
+                r'\[[^\]]*comprehensive[^\]]*report[^\]]*\]',
+                r'\[[^\]]*detailed[^\]]*analysis[^\]]*\]',
+                r'\{\{[^}]+\}\}',
+                r'<[^>]*placeholder[^>]*>',
             ]
 
             is_placeholder = False
-            if content_provided and content_provided.strip():
+            if stripped and len(stripped) < 500:
                 import re
-                content_lower = content_provided.lower()
+                stripped_lower = stripped.lower()
                 for pattern in placeholder_patterns:
-                    if re.search(pattern, content_lower, re.IGNORECASE):
-                        print(f"🔍 PLACEHOLDER DETECTED: Content matches pattern '{pattern}' - treating as no content")
+                    if re.fullmatch(pattern, stripped_lower, re.IGNORECASE | re.DOTALL):
+                        print(f"🔍 PLACEHOLDER DETECTED: Short stub ({len(stripped)} chars) matches '{pattern}' - treating as no content")
                         is_placeholder = True
                         break
 
             # Treat placeholder content as "no content"
-            has_content = bool(content_provided and content_provided.strip() and not is_placeholder)
+            has_content = bool(stripped and not is_placeholder)
 
             print(f"🔍 DEBUG: filename='{filename}', action='{action}', has_content={has_content}, is_placeholder={is_placeholder}, content_length={len(content_provided) if content_provided else 0}")
 

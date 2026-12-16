@@ -37,6 +37,7 @@ Examples (request -> verdict):
 - "who won the 2022 world cup?" -> deep_research=false, high (single fact)
 - "summarize this article for me" -> deep_research=false, high (single-source task)
 - "fix this python bug" / "what's 12% of 340" / "draft an email to the team" -> deep_research=false, high (non-research task)
+- "### Task: Generate a concise title summarizing the chat history... <chat_history>USER: Do a deep dive..." -> deep_research=false, high (UI metadata/title/tag task, NOT a research request)
 - "tell me about black holes" -> deep_research=false, medium (general explainer; broad but no depth/thoroughness signal)
 """
 
@@ -53,7 +54,8 @@ async def deep_research_gate(generate_stream: GenerateStream, user_request: str)
         "investigate deeply, well-cited report, literature review) OR is a complex, multi-faceted "
         "question that clearly needs synthesis across many sources and fact-checking.\n"
         "Keep it on the FAST path for: simple lookups, single facts, 'latest news on X', "
-        "summarizing one source, casual questions, coding, math, email, or anything quick.\n"
+        "summarizing one source, casual questions, coding, math, email, UI metadata tasks "
+        "(generating chat titles, tags, or follow-ups from <chat_history>), or anything quick.\n"
         "When unsure, prefer the FAST path (false). A wrong 'true' wastes minutes of the user's time.\n\n"
         f"{_FEWSHOT}\n"
         "Respond with STRICT JSON only, no prose:\n"
@@ -62,7 +64,7 @@ async def deep_research_gate(generate_stream: GenerateStream, user_request: str)
     prompt = f"USER REQUEST:\n{user_request}"
     try:
         raw = await _collect_stream(generate_stream, prompt, system_prompt=system_prompt,
-                                    temperature=0.0, max_tokens=200, stream=False)
+                                    temperature=0.0, max_tokens=200, stream=False, think=False)
         data = extract_json_object(raw)
         deep = bool(data.get("deep_research", False))
         conf = str(data.get("confidence", "low")).strip().lower()

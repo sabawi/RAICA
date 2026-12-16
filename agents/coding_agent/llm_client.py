@@ -647,9 +647,15 @@ class CodeGenLLMClient:
             # Get context window from config (check both naming conventions)
             context_window = config.get('context_window') or config.get('num_ctx', 32768)
 
-            # Get think parameter from config (default False to disable thinking/reasoning output)
-            # This matches the server implementation in llm_providers/ollama.py
-            think_enabled = config.get('think', False)
+            # Get think parameter from config (default False to disable thinking/reasoning output).
+            # Coerce string levels ("low"|"medium"|"high"|"max"|"xhigh") safely to bool for the
+            # ollama Python SDK's ChatRequest.think field (typed Union[bool, None]), while disable
+            # strings ("false"|"off"|"none"|"disable") map to False (SI-124).
+            raw_think = config.get('think', False)
+            if isinstance(raw_think, str):
+                think_enabled = raw_think.strip().lower() not in ('', 'false', '0', 'no', 'off', 'none', 'disable', 'disabled')
+            else:
+                think_enabled = bool(raw_think)
 
             # Log the actual values being used
             think_status = "🧠 THINK ON" if think_enabled else "⚡ THINK OFF"

@@ -3999,15 +3999,56 @@ async def _is_research_query(user_prompt: str, tools_called: List[str]) -> bool:
     return is_research
 
 
+def _is_openwebui_meta_task(prompt: str) -> bool:
+    """Detect OpenWebUI background meta-tasks (title/tags/follow-up generation) so they
+    bypass Deep Research, tool calling, arbitrator, and publishing auto-execution (SI-125).
+
+    Matches the exact legacy OpenWebUI phrases plus OpenWebUI's structural `### Task:` +
+    `<chat_history>` envelope (avoiding false positives on normal user prompts that happen
+    to use a `### Task:` markdown heading without `<chat_history>`).
+    """
+    if not prompt or not isinstance(prompt, str):
+        return False
+    low = prompt.lower()
+    if any(meta_pattern in low for meta_pattern in (
+        'generate a concise',
+        'title with emoji',
+        'generate 1-3 broad tags categorizing the main themes',
+        'categorizing the main themes of the chat history',
+    )):
+        return True
+    stripped = prompt.lstrip()
+    if stripped.startswith('### Task:') and '<chat_history>' in prompt:
+        return True
+    return False
+
+
 # Cache: "filter|categories" -> ranked category list (avoid repeated LLM calls on the hot path).
 _news_category_cache: Dict[str, List[str]] = {}
+_NEWS_CATEGORY_CACHE_MAX = 512
+_news_category_sync_by_loop = None  # WeakKeyDictionary[AbstractEventLoop, tuple[dict[str, Lock], Semaphore]]
+
+
+def _get_news_category_sync():
+    """Return per-event-loop (per_key_locks, concurrency_semaphore) for single-flight dedup (SI-126)."""
+    global _news_category_sync_by_loop
+    import weakref as _weakref
+    if _news_category_sync_by_loop is None:
+        _news_category_sync_by_loop = _weakref.WeakKeyDictionary()
+    loop = asyncio.get_running_loop()
+    entry = _news_category_sync_by_loop.get(loop)
+    if entry is None:
+        entry = ({}, asyncio.Semaphore(2))
+        _news_category_sync_by_loop[loop] = entry
+    return entry
+
 
 async def _select_news_categories_llm(news_filter: str, available_categories: List[str]) -> List[str]:
     """LLM-driven news source-category selection — RETIRES the hardcoded keyword classifier.
 
     Given the user's news topic and the list of available RSS source categories, the LLM chooses which
     categories are relevant. Policy-compliant: the LLM decides meaning; no keyword/phrase lists, no
-    per-category scoring. Cached per (filter, categories).
+    per-category scoring. Cached per (filter, categories) with single-flight dedup + bounded concurrency.
 
     Fails SAFE: on ANY failure, empty/invalid reply, or unavailable LLM → a BROAD general-news default
     (NOT the old keyword classifier, never empty). The primary model's relevance selection over the
@@ -4028,31 +4069,49 @@ async def _select_news_categories_llm(news_filter: str, available_categories: Li
     if mgr is None:
         return broad_default
 
-    prompt = (
-        "You route a news query to the most relevant SOURCE CATEGORIES for fetching RSS feeds.\n"
-        f"Available categories: {', '.join(cats)}\n\n"
-        f"News topic/query:\n{(news_filter or '')[:600]}\n\n"
-        "Return ONLY a JSON array of the 1-4 most relevant category names, spelled EXACTLY as listed "
-        'above, most relevant first. Example: ["world", "politics"]. No prose, no explanation.'
-    )
-    try:
-        chunks = []
-        async for chunk in mgr.generate_stream(prompt, temperature=0.0, max_tokens=120, stream=False):
-            chunks.append(chunk)
-        raw = "".join(chunks)
-        m = _re.search(r'\[.*?\]', raw, _re.DOTALL)
-        picked = _json.loads(m.group(0)) if m else []
-        # Keep only valid, known categories (LLM's choice ∩ our whitelist — structural, not keyword).
-        result = [c for c in picked if isinstance(c, str) and c in cats]
-        if not result:
-            raise ValueError(f"no valid categories in LLM reply: {raw[:120]!r}")
-        logger.info(f"📰 news category selection (LLM): {(news_filter or '')[:50]!r} -> {result}")
-    except Exception as e:
-        logger.warning(f"📰 news category LLM selection failed ({e}) → broad default {broad_default}")
-        result = broad_default
+    key_locks, sem = _get_news_category_sync()
+    lock = key_locks.get(cache_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        key_locks[cache_key] = lock
 
-    _news_category_cache[cache_key] = result
-    return result
+    try:
+        async with lock:
+            if cache_key in _news_category_cache:
+                return _news_category_cache[cache_key]
+            prompt = (
+                "You route a news query to the most relevant SOURCE CATEGORIES for fetching RSS feeds.\n"
+                f"Available categories: {', '.join(cats)}\n\n"
+                f"News topic/query:\n{(news_filter or '')[:600]}\n\n"
+                "Return ONLY a JSON array of the 1-4 most relevant category names, spelled EXACTLY as listed "
+                'above, most relevant first. Example: ["world", "politics"]. No prose, no explanation.'
+            )
+            try:
+                async with sem:
+                    chunks = []
+                    async for chunk in mgr.generate_stream(
+                        prompt, temperature=0.0, max_tokens=120, stream=False, think=False
+                    ):
+                        chunks.append(chunk)
+                raw = "".join(chunks)
+                m = _re.search(r'\[.*?\]', raw, _re.DOTALL)
+                picked = _json.loads(m.group(0)) if m else []
+                # Keep only valid, known categories (LLM's choice ∩ our whitelist — structural, not keyword).
+                result = [c for c in picked if isinstance(c, str) and c in cats]
+                if not result:
+                    raise ValueError(f"no valid categories in LLM reply: {raw[:120]!r}")
+                logger.info(f"📰 news category selection (LLM): {(news_filter or '')[:50]!r} -> {result}")
+            except Exception as e:
+                logger.warning(f"📰 news category LLM selection failed ({e}) → broad default {broad_default}")
+                result = broad_default
+
+            if len(_news_category_cache) >= _NEWS_CATEGORY_CACHE_MAX:
+                _news_category_cache.pop(next(iter(_news_category_cache)))
+            _news_category_cache[cache_key] = result
+            return result
+    finally:
+        if not lock.locked() and key_locks.get(cache_key) is lock:
+            key_locks.pop(cache_key, None)
 
 
 async def process_with_safe_optimization(
@@ -8096,7 +8155,7 @@ async def _judge_paper_corpora(user_prompt: str, generate_stream) -> "Optional[l
     )
     try:
         chunks = []
-        async for ch in generate_stream(prompt, temperature=0.0, max_tokens=60, stream=False):
+        async for ch in generate_stream(prompt, temperature=0.0, max_tokens=60, stream=False, think=False):
             chunks.append(ch)
         raw = "".join(chunks)
         m = re.search(r'DOMAIN:\s*(STEM|HUMANITIES|BOTH)', raw, re.IGNORECASE)
@@ -8112,6 +8171,40 @@ async def _judge_paper_corpora(user_prompt: str, generate_stream) -> "Optional[l
         return None  # BOTH → search all corpora (tool default)
     logger.info(f"🎯 dr-domain-fit (layer A): {verdict} → paper sources={sources}")
     return sources
+
+
+class _SingleFlightPaperJudge:
+    """Per-DR-run single-flight cache for `_judge_paper_corpora` (SI-126).
+
+    Prevents the check-then-await thundering herd where N concurrent `published_papers_search`
+    coroutines in `asyncio.gather` all see an empty cache before the first LLM call returns
+    and fire N identical domain-judge requests in the same millisecond (tripping HTTP 429).
+    """
+
+    def __init__(self, user_prompt: str, generate_stream):
+        self._user_prompt = user_prompt
+        self._generate_stream = generate_stream
+        self._resolved = False
+        self._sources = None
+        self._lock: Optional[asyncio.Lock] = None
+
+    async def get_sources(self) -> "Optional[list]":
+        if self._resolved:
+            return self._sources
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            if not self._resolved:
+                try:
+                    self._sources = await _judge_paper_corpora(
+                        self._user_prompt, self._generate_stream
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"🎯 paper-corpora routing skipped ({e}) → all corpora")
+                    self._sources = None
+                finally:
+                    self._resolved = True
+        return self._sources
 
 
 def _gather_gate_config() -> dict:
@@ -8839,14 +8932,20 @@ async def _deliver_document(*, content: str, title: str, slug: str, formats: lis
     for ext in (formats or []):
         _fname = f"{slug}_{timestamp}.{ext}"
         try:
-            kwargs = {"action": "create_file", "filename": _fname, "content": content, "title": title}
+            kwargs = {
+                "action": "create_file",
+                "filename": _fname,
+                "content": content,
+                "title": title,
+                "_authoritative_content": True,
+            }
             if ext == "pdf":
                 kwargs["convert_to_pdf"] = True
             res = await sandboxed.execute(**kwargs)
-            if isinstance(res, dict) and res.get("success"):
+            if isinstance(res, dict) and res.get("success") and not res.get("deferred"):
                 created_files.append(_fname)
             else:
-                file_error = (res.get("error") if isinstance(res, dict) else str(res)) or "unknown error"
+                file_error = (res.get("error") or res.get("result") if isinstance(res, dict) else str(res)) or "unknown error"
                 logger.error(f"📦 delivery: file creation failed ({ext}): {file_error}")
         except Exception as e:  # noqa: BLE001
             file_error = str(e)
@@ -10321,7 +10420,10 @@ async def llama_stream(request: Request):
         try:
             # 🔧 VARIABLE SCOPE FIX: Initialize variables at function scope
             nonlocal image_exists  # Access outer scope image_exists variable
-            is_meta_task = False  # Default value to prevent UnboundLocalError
+            # SI-125: detect OpenWebUI background meta-tasks (title/tags/follow-ups) BEFORE
+            # the Deep Research gate so a title prompt wrapping "Do a deep research..." inside
+            # <chat_history> never spawns a duplicate full Deep Research pipeline.
+            is_meta_task = _is_openwebui_meta_task(actual_user_prompt)
             tools_results = ""    # Default value to prevent UnboundLocalError
             tools_results_list = []  # Use list for O(1) append vs O(n²) string concatenation
             tools_called = []  # Track all tools that were called
@@ -10364,10 +10466,15 @@ async def llama_stream(request: Request):
                 # need multi-round research) can send {"deep_research": false} to skip the gate
                 # entirely. Server-authoritative — not prompt-dependent. Default true = unchanged.
                 _dr_client_allowed = data.get('deep_research', True)
-                _dr_on = (tools_in_use and _dr_root.get('enabled', False)
+                _dr_on = (tools_in_use and not is_meta_task
+                          and _dr_root.get('enabled', False)
                           and _dr_engine_cfg.get('enabled', False)
                           and bool(_dr_client_allowed))
-                if tools_in_use and not _dr_client_allowed:
+                if is_meta_task:
+                    logger.info(
+                        f"🚫 META-TASK DETECTED (pre-DR gate): Skipping Deep Research for: {actual_user_prompt[:80]}..."
+                    )
+                elif tools_in_use and not _dr_client_allowed:
                     logger.info("🔬 Deep research disabled for this request (client deep_research=false)")
             except Exception as _dr_cfg_err:
                 logger.warning(f"🔬 Deep research config unavailable: {_dr_cfg_err}")
@@ -10438,8 +10545,16 @@ async def llama_stream(request: Request):
                         _dr_tool_defs = []
                         _dr_tool_catalog = []
 
-                    # Layer A domain-fit routing cache (judged once per run, lazily on first paper search).
-                    _dr_paper_sources = {"v": "__unset__"}
+                    # Layer A domain-fit routing cache (SI-126: single-flight lock guarantees 1 LLM call per run)
+                    # plus bounded concurrency for academic API searches to avoid OpenAlex/S2/Crossref 429 storms.
+                    _dr_paper_judge = _SingleFlightPaperJudge(actual_user_prompt, _dr_generate_stream)
+                    try:
+                        _paper_max_conc = max(
+                            1, int((_dr_engine_cfg.get("loop") or {}).get("paper_search_max_concurrent", 3))
+                        )
+                    except (TypeError, ValueError):
+                        _paper_max_conc = 3
+                    _dr_paper_sem = asyncio.Semaphore(_paper_max_conc)
 
                     async def _dr_dispatch(name, query):
                         fn = tool_manager.available_functions.get(name)
@@ -10449,18 +10564,15 @@ async def llama_stream(request: Request):
                         # Layer A (docs/RAICA_DR_SOURCE_RELEVANCE.md): route published_papers_search to the
                         # DOMAIN-APPROPRIATE corpora — humanities topics skip arxiv/pubmed/biorxiv (STEM-only,
                         # source of the 'Byzantine Empire → CS Byzantine-Agreement papers' homonym). LLM-judged
-                        # once per run, cached, fail-open (→ all corpora). Passes sources via JSON args.
+                        # once per run via single-flight lock, fail-open (→ all corpora). Passes sources via JSON args.
                         if name == "published_papers_search":
-                            try:
-                                if _dr_paper_sources["v"] == "__unset__":
-                                    _dr_paper_sources["v"] = await _judge_paper_corpora(
-                                        actual_user_prompt, _dr_generate_stream)
-                                _srcs = _dr_paper_sources["v"]
-                                if _srcs:
-                                    _arg = json.dumps({"query": query, "sources": _srcs})
-                            except Exception as _pa_err:  # noqa: BLE001
-                                logger.warning(f"🎯 paper-corpora routing skipped ({_pa_err}) → all corpora")
+                            _srcs = await _dr_paper_judge.get_sources()
+                            if _srcs:
+                                _arg = json.dumps({"query": query, "sources": _srcs})
                         try:
+                            if name == "published_papers_search":
+                                async with _dr_paper_sem:
+                                    return await fn(_arg)
                             return await fn(_arg)
                         except Exception as _tool_err:  # one tool failing must not abort the round
                             logger.warning(f"🔬 tool '{name}' raised: {_tool_err}")
@@ -10807,14 +10919,8 @@ The above image analysis was automatically performed on newly uploaded images. T
                     # 🔧 FIX: Only check the actual user prompt, NOT conversation context
                     # 🔧 v1.0.3.9: No longer need to reassign - actual_user_prompt preserved at function level
                     # actual_user_prompt = user_prompt  # Use the original user prompt, not the system message
-                    # 🔧 FIX v1.0.3.113: More specific meta-task detection to avoid false positives
-                    # Only match EXACT Open-WebUI meta-task patterns, not partial matches
-                    is_meta_task = any(meta_pattern in actual_user_prompt.lower() for meta_pattern in [
-                        'generate a concise',
-                        'title with emoji',
-                        'generate 1-3 broad tags categorizing the main themes',  # Full phrase, not just "tags"
-                        'categorizing the main themes of the chat history'       # Full phrase, not just "summarizing"
-                    ])
+                    # 🔧 FIX v1.0.3.113 / SI-125: Single shared meta-task detector (already evaluated pre-DR gate)
+                    is_meta_task = _is_openwebui_meta_task(actual_user_prompt)
                     
                     # 🎯 DEBUG: Log meta-task detection for troubleshooting
                     logger.error(f"🔧 DEBUG_MARKER: META-TASK CHECK REACHED - prompt: {actual_user_prompt[:100]}...")

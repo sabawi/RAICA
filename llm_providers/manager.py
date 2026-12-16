@@ -114,9 +114,27 @@ class LLMManager:
                 'primary', 
                 primary_config
             )
-            
+            primary_type = primary_config.get('type', 'ollama')
+            primary_ctx = (primary_config.get('config') or {}).get('context_window_size')
+
+            def _inherit_primary_ctx(lane_name: str, lane_cfg: Dict[str, Any]) -> Dict[str, Any]:
+                """Prevent secondary lanes on the same provider from silently falling back to base.py's 8192 num_ctx."""
+                inner = lane_cfg.get('config') or {}
+                if (
+                    'context_window_size' not in inner
+                    and primary_ctx
+                    and lane_cfg.get('type', 'ollama') == primary_type
+                ):
+                    cloned = dict(lane_cfg)
+                    cloned['config'] = {**inner, 'context_window_size': primary_ctx}
+                    logger.info(
+                        f"📐 {lane_name}: context_window_size not set in config — inheriting primary ({primary_ctx})"
+                    )
+                    return cloned
+                return lane_cfg
+
             # Initialize tool calling LLM provider
-            tool_config = config_loader.get_llm_config('tool_calling')
+            tool_config = _inherit_primary_ctx('tool_calling', config_loader.get_llm_config('tool_calling'))
             self.tool_calling_provider = await self._create_provider(
                 'tool_calling',
                 tool_config
@@ -126,6 +144,7 @@ class LLMManager:
             arbitrator_config = self.config.get('arbitrator', {})
             if arbitrator_config.get('enabled', False):
                 logger.info("🧠 Arbitrator enabled - initializing arbitrator provider")
+                arbitrator_config = _inherit_primary_ctx('arbitrator', arbitrator_config)
                 self.arbitrator_provider = await self._create_provider(
                     'arbitrator',
                     arbitrator_config
