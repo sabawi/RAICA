@@ -11,12 +11,33 @@ Priority: **P1** act now · **P2** investigate soon · **P3** watch / low-impact
 
 ## Open
 
-### SI-127 — Deep Research verifier splits dense multi-entity numeric tables into 500+ atomic cell-claims [P3 — WATCH]
+*(None open at `1.0.0.363`.)*
+
+### SI-128 — Parenthesized URLs (Wikipedia disambiguation, Elsevier/Lancet DOIs) clipped in evidence extraction and Markdown citation grounding — RESOLVED 1.0.0.363
+- **Seen (2026-12-16, live local DRs & code audit):** URLs containing balanced parentheses such as
+  `https://en.wikipedia.org/wiki/Thomas_McKeown_(physician)` and `https://doi.org/10.1016/S2542-5196(21)00123-4` were
+  truncated across five sites:
+  1. `research/engine.py:42` (`_URL_RE` excluded `(` and `)`, clipping evidence URLs at `(`).
+  2. `research/pipeline.py:29,138,140` (same `_URL_RE` + `.rstrip(".,);")`).
+  3. `research/nondr_citation_audit.py:33,76` (`_URL_RE` excluded `)` + `.rstrip('.,);]')`).
+  4. `research/citation_grounding.py:44` (`_MD_LINK` stopped at the first `)`, clipping Markdown links to an unbalanced URL,
+     triggering false `fabricated` / 404 verdicts, and leaving a stray `)` when stripped).
+  5. `research/synthesis.py:457` (`_grade_relevance_shadow` ran `.rstrip('.,);]')`, clipping Layer-B URLs).
+- **Resolved (1.0.0.363):** Added shared balanced-parenthesis URL helpers (`extract_urls`, `trim_url_punctuation`, `_iter_md_links`,
+  `_sub_md_links`) in `research/citation_grounding.py` and wired all five consumers (`citation_grounding.py`, `engine.py`,
+  `pipeline.py`, `nondr_citation_audit.py`, `synthesis.py`) to them. Preserves balanced parens inside URLs while still trimming
+  enclosing prose/Markdown `)` and trailing sentence punctuation. Verified via Tier-0 `test_citation_grounding.py` (including
+  `DeepResearchEngine._dispatch_round` → `ground_citations` producer-consumer test) and `test_nondr_citation_audit.py`.
+
+### SI-127 — Deep Research verifier splits dense multi-entity numeric tables into 500+ atomic cell-claims — RESOLVED 1.0.0.363
 - **Seen (2026-12-16, local 5-stock DR on `deepseek-v4.1-flash:1214-cloud`):** On a 69.5K-char 5-stock financial report,
   `research/synthesis.py:verify()` obeyed *"be EXHAUSTIVE, not selective"* literally per table cell, emitting 555 atomic
   claim JSON objects (206.5K chars, 146.5s) and hitting even the raised `65536` cap (`done_reason=length`). `_salvage_claim_objects`
   cleanly salvaged all 555 (`555/555 supported`), and the posted `@Ask` reply with 20/20 inline charts was unaffected.
-- **Next:** Consider instructing the verifier prompt to group per-entity tabular rows rather than emitting one JSON object per table cell.
+- **Resolved (1.0.0.363):** Added `GROUPING FOR DENSE TABLES & METRIC LISTS` policy directive to `research/synthesis.py:verify()`
+  instructing the verifier to consolidate consistent per-entity/table-row numeric metrics into one grouped claim per entity/row/section
+  while explicitly splitting out any `contradicted` or `unverified` figure as its own standalone claim (so discrepancies are never
+  buried) and keeping `note` concise (`<= 15 words`). Regression-locked in `tests/unit/test_synthesis_integrity_directives.py`.
 
 ### SI-126 — Concurrent `published_papers_search` and news-category LLM calls trigger Ollama/academic 429 storms — RESOLVED 1.0.0.362
 - **Seen (2026-12-16, local GR+QM & Economic DRs):** In `_dr_dispatch`, `_dr_paper_sources["v"] == "__unset__"` checked

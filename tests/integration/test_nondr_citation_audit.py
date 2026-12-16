@@ -77,6 +77,16 @@ def test_empty_evidence_is_failsafe():
     assert a["fabricated"] == 0, a
 
 
+def test_parenthesized_urls_in_evidence_and_answer_not_false_fabricated():
+    wiki = "https://en.wikipedia.org/wiki/Thomas_McKeown_(physician)"
+    doi = "https://doi.org/10.1016/S2542-5196(21)00123-4"
+    evidence = f"🔗 CITATION URL: {wiki}\nSee also ({doi}).\n"
+    answer = f"According to [Thomas McKeown]({wiki}) and [Lancet]({doi})."
+    a = audit_citations(answer, evidence)
+    assert a["cited"] == 2 and a["distinct_urls"] == 2, a
+    assert a["fabricated"] == 0, a
+
+
 def test_never_raises_and_formats():
     for bad in (None, "", 123, "no links here"):
         a = audit_citations(bad if isinstance(bad, str) or bad is None else str(bad), "")

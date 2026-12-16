@@ -20,13 +20,12 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
+from research.citation_grounding import extract_urls
 from research.engine import (DeepResearchEngine, _collect_stream, extract_json_object,
                              configure_retry, set_retry_notice_callback)
 from research.synthesis import ResearchSynthesizer
 
 logger = logging.getLogger(__name__)
-
-_URL_RE = re.compile(r'https?://[a-zA-Z0-9./_%?=&:+~#-]+')
 
 
 def _domain_of(url: str) -> str:
@@ -134,10 +133,10 @@ def _low_cred_cited_section(answer_text: str, credibility: Dict[str, str],
         return ""
     # Which low-cred domains are actually cited in the answer body?
     cited = {}
-    for url in _URL_RE.findall(answer_text):
-        d = _domain_of(url.rstrip(".,);"))
+    for url in extract_urls(answer_text):
+        d = _domain_of(url)
         if d in low_cred_domains and d not in cited:
-            cited[d] = url.rstrip(".,);")
+            cited[d] = url
     if not cited:
         return ""
     lines = ["\n\n**⚠️ Low-credibility sources cited in this answer** — the response references the "

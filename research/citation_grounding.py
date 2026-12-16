@@ -39,9 +39,121 @@ _TRACKING_PARAMS = {
 _FLAG_MARKER = "⚠️ [unverified — no working source] "
 
 # Citation link patterns. HTML `<a ... href="URL" ...>TEXT</a>` (attrs may precede/follow href);
-# Markdown `[TEXT](URL)`.
+# Markdown `[TEXT](URL)` uses a balanced-parenthesis scanner (_iter_md_links) so URLs containing
+# balanced parens (Wikipedia `_(physician)`, Elsevier/Lancet DOIs `S2542-5196(21)00123-4`) are
+# matched in full without swallowing an enclosing prose `)`.
 _HTML_LINK = re.compile(r'<a\b([^>]*?)href="(https?://[^"]+)"([^>]*)>(.*?)</a>', re.IGNORECASE | re.DOTALL)
-_MD_LINK = re.compile(r'\[([^\]]*)\]\((https?://[^)\s]+)\)')
+_MD_LINK_START = re.compile(r'\[([^\[\]]*)\]\((?=https?://)')
+_URL_SCHEME_RE = re.compile(r'https?://')
+_URL_STOP_CHARS = frozenset('<>"`[]{}\\|')
+_URL_TRAILING_PUNCT = '.,;:!?*'
+
+
+def trim_url_punctuation(url: str) -> str:
+    """Strip trailing prose punctuation and unmatched delimiters from a URL while preserving
+    balanced parentheses/brackets that belong to the URL itself (e.g. `_(physician)` or
+    `S2542-5196(21)00123-4`)."""
+    u = (url or "").strip()
+    while u:
+        prev = u
+        u = u.rstrip(_URL_TRAILING_PUNCT)
+        while u.endswith(")") and u.count(")") > u.count("("):
+            u = u[:-1]
+        while u.endswith("]") and u.count("]") > u.count("["):
+            u = u[:-1]
+        while u.endswith("(") and u.count("(") > u.count(")"):
+            u = u[:-1]
+        if u == prev:
+            break
+    return u
+
+
+def extract_urls(text: str) -> List[str]:
+    """Extract raw http(s) URLs from evidence or prose text without clipping balanced
+    parentheses inside URLs and without swallowing enclosing prose/Markdown `)` delimiters."""
+    if not text:
+        return []
+    n = len(text)
+    out: List[str] = []
+    pos = 0
+    while pos < n:
+        mo = _URL_SCHEME_RE.search(text, pos)
+        if not mo:
+            break
+        start = mo.start()
+        i = mo.end()
+        depth = 0
+        while i < n:
+            ch = text[i]
+            if ch.isspace() or ch in _URL_STOP_CHARS:
+                break
+            if ch == "'":
+                if not (i > start and i + 1 < n and text[i - 1].isalnum() and text[i + 1].isalnum()):
+                    break
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            i += 1
+        u = trim_url_punctuation(text[start:i])
+        if "://" in u and u.split("://", 1)[1]:
+            out.append(u)
+        pos = max(i, mo.end())
+    return out
+
+
+def _iter_md_links(text: str):
+    """Yield (start, end, link_text, url) for Markdown links `[text](https://...)` with balanced
+    parenthesis support inside URLs."""
+    if not text:
+        return
+    n = len(text)
+    pos = 0
+    while pos < n:
+        mo = _MD_LINK_START.search(text, pos)
+        if not mo:
+            break
+        url_start = mo.end()
+        i = url_start
+        depth = 1
+        while i < n:
+            ch = text[i]
+            if ch.isspace() or ch in '<>"':
+                break
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    url = text[url_start:i]
+                    if "://" in url and url.split("://", 1)[1]:
+                        yield (mo.start(), i + 1, mo.group(1), url)
+                    pos = i + 1
+                    break
+            i += 1
+        else:
+            pos = url_start
+            continue
+        if depth != 0:
+            pos = url_start
+
+
+def _sub_md_links(text: str, repl) -> str:
+    """Replace Markdown links `[text](https://...)` using `repl(full_match, link_text, url)`."""
+    if not text:
+        return text
+    parts: List[str] = []
+    last = 0
+    for start, end, link_text, url in _iter_md_links(text):
+        parts.append(text[last:start])
+        parts.append(repl(text[start:end], link_text, url))
+        last = end
+    if not parts:
+        return text
+    parts.append(text[last:])
+    return "".join(parts)
 
 
 def extract_cited_urls(answer: str) -> List[str]:
@@ -50,12 +162,15 @@ def extract_cited_urls(answer: str) -> List[str]:
     means exactly the links grounding/liveness will consider. PURE, offline — no network."""
     seen: Set[str] = set()
     out: List[str] = []
-    for pat in (_HTML_LINK, _MD_LINK):
-        for mo in pat.finditer(answer or ""):
-            u = mo.group(2)
-            if u and u not in seen:
-                seen.add(u)
-                out.append(u)
+    for mo in _HTML_LINK.finditer(answer or ""):
+        u = mo.group(2)
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+    for _start, _end, _text, u in _iter_md_links(answer or ""):
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
     return out
 
 
@@ -74,9 +189,8 @@ def extract_cited_links(answer: str):
         if url and key not in seen:
             seen.add(key)
             out.append((text, url))
-    for mo in _MD_LINK.finditer(answer or ""):
-        url = mo.group(2)
-        text = (mo.group(1) or "").strip()
+    for _start, _end, raw_text, url in _iter_md_links(answer or ""):
+        text = (raw_text or "").strip()
         key = (text, url)
         if url and key not in seen:
             seen.add(key)
@@ -171,19 +285,19 @@ def _ground_block(block: str, allowed: Set[str], dead: Set[str], off_topic: Set[
         stats["stripped_urls"].append((verdict, mo.group(2)))
         return mo.group(4)  # keep the anchor's visible text, drop the link
 
-    def _sub_md(mo):
-        verdict = _classify(mo.group(2), allowed, dead, off_topic)
+    def _sub_md(full_match: str, link_text: str, url: str) -> str:
+        verdict = _classify(url, allowed, dead, off_topic)
         counts["links"] += 1
         if verdict == "valid":
             counts["valid"] += 1
             stats["valid"] += 1
-            return mo.group(0)
+            return full_match
         stats[verdict] += 1
-        stats["stripped_urls"].append((verdict, mo.group(2)))
-        return mo.group(1)  # keep the link text
+        stats["stripped_urls"].append((verdict, url))
+        return link_text  # keep the link text
 
     new_block = _HTML_LINK.sub(_sub_html, block)
-    new_block = _MD_LINK.sub(_sub_md, new_block)
+    new_block = _sub_md_links(new_block, _sub_md)
     return new_block, counts["links"], counts["valid"]
 
 

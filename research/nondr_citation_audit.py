@@ -23,14 +23,10 @@ Reuses ``research.citation_grounding.extract_cited_links`` + ``normalize_url``.
 """
 from __future__ import annotations
 
-import re
 from typing import Any, Dict
 from urllib.parse import urlsplit
 
-from research.citation_grounding import extract_cited_links
-
-# Any URL appearing in the evidence text (the prompt/context the model was shown).
-_URL_RE = re.compile(r'https?://[^\s<>"\')\]}]+')
+from research.citation_grounding import extract_cited_links, extract_urls
 
 
 def _bare_homepage(url: str) -> bool:
@@ -72,8 +68,8 @@ def audit_citations(answer: str, evidence_text: str) -> Dict[str, Any]:
 
     evidence = set()
     try:
-        for u in _URL_RE.findall(evidence_text or ""):
-            n = _norm_match(u.rstrip('.,);]'))
+        for u in extract_urls(evidence_text or ""):
+            n = _norm_match(u)
             if n:
                 evidence.add(n)
     except Exception:

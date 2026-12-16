@@ -36,10 +36,9 @@ import re
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
-logger = logging.getLogger(__name__)
+from research.citation_grounding import extract_urls
 
-# Extract URLs from tool output for coverage signals + dedup (structural, not semantic).
-_URL_RE = re.compile(r'https?://[a-zA-Z0-9./_%?=&:+~#-]+')
+logger = logging.getLogger(__name__)
 
 # Type aliases for the injected dependencies
 GenerateStream = Callable[..., Any]          # async generator: (prompt, **kwargs) -> AsyncIterator[str]
@@ -759,7 +758,7 @@ class DeepResearchEngine:
                 "query": t.get("query"),
                 "round": round_num,
                 "content": content,
-                "urls": sorted(set(_URL_RE.findall(content))),
+                "urls": sorted(set(extract_urls(content))),
                 "chars": len(content),
             })
         logger.info("🔎 Round %d: dispatched %d source(s), gathered %d evidence item(s)",

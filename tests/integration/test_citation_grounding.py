@@ -11,7 +11,14 @@ import os
 import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
-from research.citation_grounding import ground_citations, normalize_url
+from research.citation_grounding import (
+    extract_cited_links,
+    extract_cited_urls,
+    extract_urls,
+    ground_citations,
+    normalize_url,
+    trim_url_punctuation,
+)
 
 
 def _a(url, text):
@@ -102,6 +109,130 @@ def test_no_links_is_noop():
     answer = "<p>Just prose, no citations.</p>"
     res = ground_citations(answer, [WIKI1])
     assert res["text"] == answer and res["stats"]["items_total"] == 0
+
+
+# ---- SI-128: parenthesized URLs (Wikipedia disambiguation, Elsevier/Lancet DOIs) ----
+WIKI_PAREN = "https://en.wikipedia.org/wiki/Thomas_McKeown_(physician)"
+DOI_PAREN = "https://doi.org/10.1016/S2542-5196(21)00123-4"
+FAKE_PAREN = "https://en.wikipedia.org/wiki/Nonexistent_Person_(historian)"
+
+
+def test_parenthesized_wikipedia_and_doi_markdown_links_valid_kept_verbatim():
+    answer = (
+        f"See [Thomas McKeown]({WIKI_PAREN}) and "
+        f"[Lancet Planetary Health]({DOI_PAREN}) for details."
+    )
+    assert extract_cited_urls(answer) == [WIKI_PAREN, DOI_PAREN]
+    assert extract_cited_links(answer) == [
+        ("Thomas McKeown", WIKI_PAREN),
+        ("Lancet Planetary Health", DOI_PAREN),
+    ]
+    res = ground_citations(answer, [WIKI_PAREN, DOI_PAREN])
+    assert res["text"] == answer  # lossless when valid
+    assert res["stats"]["valid"] == 2 and res["stats"]["fabricated"] == 0
+
+
+def test_parenthesized_fabricated_markdown_link_stripped_without_stray_paren():
+    answer = f"Unverified bio [Fake Historian]({FAKE_PAREN}) and real [McKeown]({WIKI_PAREN})."
+    res = ground_citations(answer, [WIKI_PAREN])
+    assert res["stats"]["valid"] == 1 and res["stats"]["fabricated"] == 1
+    assert res["stats"]["stripped_urls"] == [("fabricated", FAKE_PAREN)]
+    assert res["text"] == f"Unverified bio Fake Historian and real [McKeown]({WIKI_PAREN})."
+
+
+def test_markdown_link_inside_prose_parentheses_preserves_outer_paren():
+    valid_prose = f"Mortality fell earlier (see [Thomas McKeown]({WIKI_PAREN}))."
+    res_valid = ground_citations(valid_prose, [WIKI_PAREN])
+    assert res_valid["text"] == valid_prose
+    assert res_valid["stats"]["valid"] == 1 and res_valid["stats"]["fabricated"] == 0
+
+    fake_prose = f"Claimed bio (see [Fake Historian]({FAKE_PAREN}))."
+    res_fake = ground_citations(fake_prose, [WIKI_PAREN], on_unsourced="off")
+    assert res_fake["text"] == "Claimed bio (see Fake Historian)."
+    assert res_fake["stats"]["fabricated"] == 1
+
+
+def test_extract_urls_balanced_parens_and_prose_delimiters():
+    blob = (
+        f"📄 SOURCE: Thomas McKeown (physician)\n"
+        f"🔗 CITATION URL: {WIKI_PAREN}\n"
+        f"Inline prose (see {WIKI_PAREN}).\n"
+        f"Period inside parens (see {WIKI_PAREN}.)\n"
+        f"Markdown [Lancet]({DOI_PAREN}), trailing comma.\n"
+        f"Plain in parens (see https://example.com/a) and adjacent "
+        f"(https://example.com/b)(https://example.com/c).\n"
+        f"Bold **https://example.com/d** and JSON {{\"u\": \"{DOI_PAREN}\"}}.\n"
+        f"Table | https://example.com/e|col2 |\n"
+        f"Apostrophe https://en.wikipedia.org/wiki/O'Brien and dict {{'u':'https://example.com/f','k':'v'}}.\n"
+    )
+    got = extract_urls(blob)
+    assert WIKI_PAREN in got, got
+    assert DOI_PAREN in got, got
+    assert "https://example.com/a" in got, got
+    assert "https://example.com/b" in got, got
+    assert "https://example.com/c" in got, got
+    assert "https://example.com/d" in got, got
+    assert "https://example.com/e" in got, got
+    assert "https://en.wikipedia.org/wiki/O'Brien" in got, got
+    assert "https://example.com/f" in got, got
+    # None of the extracted URLs may carry clipped parens or trailing prose punctuation
+    assert all(not u.endswith((")", ".", ",", "*", "|", "'")) or u.endswith("(physician)") for u in got), got
+
+
+def test_trim_url_punctuation_preserves_balanced_parens():
+    assert trim_url_punctuation(f"{WIKI_PAREN}.") == WIKI_PAREN
+    assert trim_url_punctuation(f"{WIKI_PAREN})") == WIKI_PAREN
+    assert trim_url_punctuation(f"{WIKI_PAREN}).") == WIKI_PAREN
+    assert trim_url_punctuation("https://example.com/a)") == "https://example.com/a"
+    assert trim_url_punctuation(f"{DOI_PAREN},") == DOI_PAREN
+
+
+def test_engine_to_ground_citations_producer_consumer_parenthesized_urls():
+    """Producer-consumer contract: URLs extracted by DeepResearchEngine._dispatch_round
+    must match the URLs parsed by ground_citations() and pipeline._low_cred_cited_section."""
+    import asyncio
+    from research.engine import DeepResearchEngine
+    from research.pipeline import _low_cred_cited_section
+
+    tool_output = (
+        f"📄 SOURCE: Thomas McKeown (physician)\n"
+        f"🔗 CITATION URL: {WIKI_PAREN}\n"
+        f"CONTENT: Historical demography study also referencing ({DOI_PAREN}).\n"
+    )
+
+    async def fake_gen(*a, **kw):
+        if False:
+            yield ""
+
+    async def fake_dispatch(source, query):
+        return tool_output
+
+    eng = DeepResearchEngine(fake_gen, fake_dispatch, {"sources": {"allowed": ["search_web"]}})
+    items = asyncio.run(
+        eng._dispatch_round(
+            [{"sub_question_id": "sq1", "source": "search_web", "query": "McKeown"}],
+            round_num=1,
+            executed=set(),
+        )
+    )
+    ev_urls = {u for e in items for u in (e.get("urls") or [])}
+    assert WIKI_PAREN in ev_urls, ev_urls
+    assert DOI_PAREN in ev_urls, ev_urls
+
+    answer = (
+        f"Evidence from [Thomas McKeown]({WIKI_PAREN}) and "
+        f"[Lancet]({DOI_PAREN}) confirms the timeline."
+    )
+    res = ground_citations(answer, ev_urls)
+    assert res["text"] == answer
+    assert res["stats"]["valid"] == 2 and res["stats"]["fabricated"] == 0
+
+    lc = _low_cred_cited_section(
+        answer,
+        {"en.wikipedia.org": "low_credibility"},
+        {"en.wikipedia.org": "test reason"},
+    )
+    assert f"({WIKI_PAREN})" in lc, lc
 
 
 if __name__ == "__main__":

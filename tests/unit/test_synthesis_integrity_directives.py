@@ -81,3 +81,15 @@ def test_all_three_reach_the_same_prompt_the_model_sees():
     assert tail.count('"- ') >= 3 or BLOCK.count("- ") >= 3
     # they must sit inside the same concatenated system-prompt literal as existing rules
     assert "PRIMARY-FIRST" in SRC and "Do NOT overstate your sourcing" in SRC
+
+
+def test_si127_verifier_table_grouping_directive_shipped():
+    """SI-127: verifier must group dense numeric tables/entity readouts per row/entity
+    while splitting out contradicted/unverified figures — pure policy, no regex/keywords."""
+    idx = SRC.index("GROUPING FOR DENSE TABLES & METRIC LISTS")
+    vblock = SRC[idx:idx + 1200]
+    assert "DO NOT emit a separate JSON claim object for every individual" in vblock
+    assert "ONE grouped claim per entity/row/section" in vblock
+    assert "contradicted" in vblock and "unverified" in vblock
+    assert "standalone claim" in vblock
+    assert not re.search(r"re\.(match|search|compile|findall)", vblock)

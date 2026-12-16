@@ -449,12 +449,13 @@ class ResearchSynthesizer:
         keyword lists (LLM-Policy Gate). Any error → no-op. Title↔URL is extracted from the evidence content
         source blocks (works at title granularity — the homonym shares the same domain, so domain-grading
         cannot catch it)."""
+        from research.citation_grounding import trim_url_punctuation
         _TU = re.compile(r'(?:📄 SOURCE:|Title:)[ \t]*(.+?)[ \t]*\n🔗 (?:MANDATORY )?CITATION URL:\s*(\S+)')
         pairs: List[tuple] = []
         seen = set()
         for e in evidence:
             for title, url in _TU.findall(e.get("content", "") or ""):
-                u = url.rstrip('.,);]')
+                u = trim_url_punctuation(url)
                 k = u.lower()
                 t = (title or "").strip()
                 if t and k not in seen:
@@ -1210,8 +1211,17 @@ class ResearchSynthesizer:
             "the ANSWER — be EXHAUSTIVE, not selective. Long answers contain many claims; go through the "
             "answer section by section and capture each substantive factual assertion (statistics, "
             "dates, causal/mechanistic statements, attributions, named findings). Do NOT sample or "
-            "summarize — aim for complete coverage of the answer's factual content. Then verify each "
-            "claim against the EVIDENCE. For every claim assign:\n"
+            "summarize — aim for complete coverage of the answer's factual content. "
+            "GROUPING FOR DENSE TABLES & METRIC LISTS: When the answer presents a dense numeric table or "
+            "a multi-metric readout for an entity (e.g. a stock's technical indicators, valuation multiples, "
+            "or a multi-column comparison row), DO NOT emit a separate JSON claim object for every individual "
+            "table cell or sub-metric. Instead, consolidate each entity's or table row's consistent metrics "
+            "into ONE grouped claim per entity/row/section (e.g. '<Entity> technical & valuation metrics: "
+            "price $X, P/E Y, RSI Z, SMA-50 $W, analyst consensus ...'), EXCEPT split out any individual "
+            "figure that is 'contradicted' or 'unverified' into its own standalone claim so discrepancies "
+            "are never buried inside a 'supported' group. Keep narrative/causal claims, attributions, and "
+            "distinct findings as individual claims, and keep 'note' concise (<= 15 words). "
+            "Then verify each claim against the EVIDENCE. For every claim assign:\n"
             f"- verdict: 'supported' (>= {self._min_sources} independent sources in the evidence agree), "
             "'contradicted' (evidence sources disagree), or 'unverified' (not corroborated by the evidence)\n"
             "- flag_reason: ONLY for contradicted/unverified claims, classify WHY (this matters — it "
