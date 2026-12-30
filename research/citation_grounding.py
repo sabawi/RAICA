@@ -222,6 +222,37 @@ def normalize_url(url: str) -> str:
         return url.strip().lower()
 
 
+def restore_evidence_urls(answer: str, evidence_urls: Iterable[str]) -> Tuple[str, int]:
+    """Give a cited link back the query string it had in the evidence. Returns (text, links changed).
+
+    2026-12-30: search returned Yahoo articles as `…/story.html?fr=sycsrp_catchall`, the report cited
+    `…/story.html`, and seven real sources were stripped as "fabricated". No list of tracking parameters can
+    keep up, so the evidence decides: a link cited with NO query whose address matches exactly ONE gathered
+    URL apart from the query is that URL. It is REPLACED, not merely accepted: where the query names the
+    page (`/watch?v=…`) the shortened link would open something else. A cited query that differs from the
+    evidence, or several candidates, is left alone for ground_citations to judge."""
+    exact, by_page = set(), {}
+    for u in evidence_urls or ():
+        n = normalize_url(u)
+        if n:
+            exact.add(n)
+            by_page.setdefault(n.split('?', 1)[0], {}).setdefault(n, u)
+    changed = 0
+
+    def _resolve(url: str) -> str:
+        nonlocal changed
+        n = normalize_url(url)
+        candidates = by_page.get(n, {})
+        if '?' in n or n in exact or len(candidates) != 1:
+            return url
+        changed += 1
+        return next(iter(candidates.values()))
+
+    text = _HTML_LINK.sub(lambda m: m.group(0).replace(m.group(2), _resolve(m.group(2)), 1), answer or "")
+    text = _sub_md_links(text, lambda full, label, url: f"[{label}]({_resolve(url)})")
+    return text, changed
+
+
 def _classify(url: str, allowed: Set[str], dead: Set[str],
               off_topic: "Set[str]" = frozenset()) -> str:
     """Return 'valid' | 'rotted' | 'fabricated' | 'off_topic' for a cited URL."""

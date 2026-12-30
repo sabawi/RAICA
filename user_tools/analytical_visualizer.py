@@ -475,7 +475,9 @@ Respond with ONLY the Python code following this exact format."""
             # MPLBACKEND=Agg: the code runs headless — an interactive default (QtAgg) crashes with
             # "could not load the Qt platform plugin" and no chart is produced.
             import sys as _sys
-            result = subprocess.run(
+            # In a worker thread: it runs for up to 30s, and on the event loop it froze every other request.
+            result = await asyncio.to_thread(
+                subprocess.run,
                 [_sys.executable, temp_file_path],
                 capture_output=True,
                 text=True,

@@ -823,6 +823,26 @@ if is_meta_task:
 
 ### Core LLM Endpoints
 
+#### Charts: say who is asking (v1.0.0.364)
+
+An answer can contain charts as markers: `[[chart:<path>|align=center|caption="..."]]`. An optional `client` field in the
+body of `/v1`, `/llama3_1b/stream` and `/v1/chat/completions` decides where the pictures are kept:
+
+| `client` | Marker path | Get the picture |
+|---|---|---|
+| a name in `charts.hosted.clients` (shipped: `agent-oo1`) | `/charts/media/<id>.png` | `GET http://localhost:5000/charts/media/<id>.png` |
+| absent, or any other name | NewX's own media path | charts are uploaded to NewX (`charts.newx_upload_url`) |
+
+```bash
+curl -X POST "http://localhost:5000/v1/chat/completions" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "RAICA-Model1", "client": "agent-oo1",
+       "messages": [{"role": "user", "content": "Show me the KO price chart"}]}'
+```
+
+To add a caller, add its name to `charts.hosted.clients` in `config/llm_config.yaml`. Pictures are kept for
+`retention_hours` (168), at most `max_files` (2000). The name selects a storage place only; it grants no permissions.
+
 #### 1. Basic Chat Completion
 **Endpoint**: `POST /v1/chat/completions`
 

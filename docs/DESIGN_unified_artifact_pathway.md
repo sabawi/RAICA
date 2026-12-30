@@ -176,3 +176,28 @@ The 4 prompts above, each asserted through the real `/v1` entry point end-to-end
 ## 11. Back-out
 Branch `feature/unified-artifacts`; each increment flag-gated where it changes live behavior. Drop the branch
 to abandon. `main` and prod untouched until a benchmarked, end-to-end-verified merge.
+
+
+---
+
+## Where a chart is kept: the caller decides (v1.0.0.364)
+
+NewX was the only consumer of `[[chart:…]]` when this pathway was designed, so every chart was uploaded to NewX.
+Agent-oo1 also asks RAICA for reports; its charts went to NewX (or nowhere, when NewX was down).
+
+| Request | Charts | URL in the marker |
+|---|---|---|
+| no `client`, or a name not in `charts.hosted.clients` (all NewX requests) | uploaded to NewX, unchanged | the one NewX returns (`/static/images/media/…`) |
+| `client` listed in `charts.hosted.clients` | kept by RAICA in `charts.hosted.directory` | `/charts/media/<32 hex>.<ext>`, served by RAICA |
+
+- **Path of the name:** `client` in the request body → `OpenAIChatRequest.client` → `native_request_data` →
+  `chart_publisher.set_chart_client()`, called in the request handler and again in `generate_stream`. It is a context
+  variable, so tools running in worker threads must be started with a copied context (`asyncio.to_thread`, or
+  `contextvars.copy_context()` as in the stock analyzer).
+- **One decision point:** `chart_publisher.publish_chart` / `charts_enabled`. Every chart tool goes through them.
+- **The cache key includes the destination**, so neither side can be handed the other's URL.
+- **The marker holds a path, not a full address.** A full address would be collected as research evidence and cited.
+- **Not an authorization.** The name selects a storage place; it grants no tool and no delivery right.
+- **NewX unreachable:** when no connection can be opened, nothing is drawn or uploaded for
+  `charts.newx_retry_seconds`, then one upload is tried again. An error answer or a slow or broken upload never pauses.
+- **Adding a caller:** add its name to `charts.hosted.clients`.

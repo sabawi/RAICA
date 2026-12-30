@@ -11,12 +11,15 @@ import os
 import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+import pytest
+
 from research.citation_grounding import (
     extract_cited_links,
     extract_cited_urls,
     extract_urls,
     ground_citations,
     normalize_url,
+    restore_evidence_urls,
     trim_url_punctuation,
 )
 
@@ -241,3 +244,43 @@ if __name__ == "__main__":
         fn()
         print(f"PASS: {fn.__name__}")
     print("ALL TESTS PASSED")
+
+
+# ── SI-130: a link cited without the query string it was gathered with ───────────────────────────────────────
+YAHOO = "https://finance.yahoo.com/news/nvidia-earnings-123.html"
+GATHERED = YAHOO + "?fr=sycsrp_catchall"
+
+
+def test_a_link_cited_without_its_query_string_is_not_fabricated():
+    """2026-12-30: seven real sources were stripped from one report because search had returned them with
+    ?fr=sycsrp_catchall and the writer cited them without it."""
+    answer = f"Up 5% [Yahoo]({YAHOO}), <a href=\"{YAHOO}\">again</a>."
+    text, changed = restore_evidence_urls(answer, [GATHERED, WIKI1])
+    assert changed == 2 and text.count(GATHERED) == 2
+    res = ground_citations(text, [GATHERED, WIKI1])
+    assert res["stats"]["fabricated"] == 0 and res["text"].count(GATHERED) == 2
+
+
+@pytest.mark.parametrize("cited,evidence", [
+    ("https://finance.yahoo.com/news/invented-999.html", [GATHERED]),                    # another page
+    (YAHOO + "?id=7", [GATHERED]),                                                       # another query
+    ("https://site.example/watch", ["https://site.example/watch?v=1", "https://site.example/watch?v=2"]),  # which?
+    ("https://finance.yahoo.com/", [GATHERED]),                                          # only the site
+])
+def test_only_a_certain_match_is_restored(cited, evidence):
+    """The guard must still catch invented links: no query-blind matching beyond the one unambiguous case."""
+    answer = f"See [this]({cited})."
+    assert restore_evidence_urls(answer, evidence) == (answer, 0)
+    assert ground_citations(answer, evidence)["stats"]["fabricated"] == 1
+
+
+def test_a_restored_link_opens_the_page_that_was_read():
+    """Merely accepting https://site.example/watch would leave the reader with a link to nothing."""
+    page = "https://site.example/watch?v=abc"
+    assert restore_evidence_urls("[clip](https://site.example/watch)", [page]) == (f"[clip]({page})", 1)
+
+
+def test_exact_citations_are_left_exactly_as_written():
+    answer = f"[a]({WIKI1}) and [b]({YAHOO}) text"
+    assert restore_evidence_urls(answer, [WIKI1, YAHOO, GATHERED]) == (answer, 0)
+    assert restore_evidence_urls("", [WIKI1]) == ("", 0) and restore_evidence_urls(answer, []) == (answer, 0)

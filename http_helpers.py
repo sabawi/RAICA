@@ -82,7 +82,7 @@ async def pooled_get(url: str, headers: Optional[Dict[str, str]] = None,
             'headers': {},
             'url': url,
             'ok': False,
-            'error': str(e)
+            'error': str(e) or type(e).__name__   # a timeout has no text of its own
         }
 
 
@@ -135,7 +135,7 @@ async def pooled_post(url: str, data: Optional[Any] = None,
             'headers': {},
             'url': url,
             'ok': False,
-            'error': str(e)
+            'error': str(e) or type(e).__name__   # a timeout has no text of its own
         }
 
 
@@ -169,7 +169,7 @@ def sync_pooled_get(url: str, headers: Optional[Dict[str, str]] = None,
             'headers': {},
             'url': url,
             'ok': False,
-            'error': str(e)
+            'error': str(e) or type(e).__name__   # a timeout has no text of its own
         }
     finally:
         # Release the connection on EVERY path, including the exception path where the
@@ -224,7 +224,7 @@ def sync_pooled_post(url: str, data: Optional[Any] = None,
             'headers': {},
             'url': url,
             'ok': False,
-            'error': str(e)
+            'error': str(e) or type(e).__name__   # a timeout has no text of its own
         }
 
 

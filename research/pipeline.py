@@ -14,6 +14,7 @@ Dependency-injected so it stays decoupled from the server and unit-testable:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -373,11 +374,14 @@ async def run_deep_research_pipeline(
     # rate first. No-op on healthy paths (wiki/papers/static: every cited URL is in evidence). Must NEVER
     # discard a hard-won answer. See docs/RAICA_CITATION_GROUNDING_BY_REFERENCE.md.
     try:
-        from research.citation_grounding import ground_citations, extract_cited_urls
+        from research.citation_grounding import ground_citations, extract_cited_urls, restore_evidence_urls
         _cg = config.get("citation_grounding", {}) or {}
         if _cg.get("enabled", True):
             _shadow = bool(_cg.get("shadow", True))
             _ev_urls = {u for e in evidence for u in (e.get("urls") or []) if u}
+            # The writer often drops a link's "?…" part. Put the gathered address back BEFORE the checks
+            # below, so they judge (and the reader gets) the address a tool really returned.
+            _restored, _n_restored = restore_evidence_urls(answer, _ev_urls)
 
             # ── Output-side citation LIVENESS (docs/RAICA_DR_CITATION_LIVENESS.md) ─────────────────────────
             # The evidence URL set (engine.py `_URL_RE` over the WHOLE block) also captures URLs embedded in
@@ -396,11 +400,13 @@ async def run_deep_research_pipeline(
                 _vl_enforcing = not _vl_shadow
                 try:
                     from research.link_liveness import filter_live_article_urls
-                    _cited = extract_cited_urls(answer)
+                    _cited = extract_cited_urls(_restored if _vl_enforcing else answer)
                     _dead = []
                     if _cited:
-                        _live = filter_live_article_urls(
-                            _cited, timeout=float(_vl.get("timeout_seconds", 6)),
+                        # In a worker thread: it waits on up to a hundred web pages, and on the event
+                        # loop that froze every other request (32s on 2026-12-30).
+                        _live = await asyncio.to_thread(
+                            filter_live_article_urls, _cited, timeout=float(_vl.get("timeout_seconds", 6)),
                             max_workers=int(_vl.get("max_workers", 8)))
                         _dead = [u for u in _cited if u not in _live]
                     # ALWAYS log when the step runs (dead=0 included): the baseline needs the denominator
@@ -418,6 +424,10 @@ async def run_deep_research_pipeline(
             # stripped — keeping the visible headline text. This also enforces fabricated-link stripping
             # (URLs no tool returned); both are lossless, link-only removals of a bad citation.
             _effective_shadow = _shadow and not _vl_enforcing
+            if not _effective_shadow and _n_restored:
+                answer = _restored
+                logger.info("🔗 citation-grounding: %d cited link(s) restored to the exact address gathered",
+                            _n_restored)
             # Layer B ENFORCE (docs/RAICA_DR_SOURCE_RELEVANCE.md): drop OFF-TOPIC (homonym/domain-collision)
             # citations. B judged the gathered evidence during synthesis (synthesizer._last_off_topic_urls);
             # pass them here when B is enforcing (source_relevance.shadow=false) so ground_citations strips the

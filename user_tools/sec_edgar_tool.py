@@ -7,6 +7,7 @@ This tool retrieves official SEC filings data which is authoritative and FREE.
 All output is formatted with Context Engineering standards for perfect LLM citations.
 """
 
+import asyncio
 from typing import Dict, Any, List
 from user_tools.base_user_tool import BaseUserTool
 from utils.sec_edgar_client import SECEdgarClient
@@ -118,7 +119,9 @@ Returns authoritative data from SEC EDGAR public filings with proper citations."
 
             # Fetch filings with graceful degradation
             try:
-                filings = self.client.get_company_filings(
+                # In a worker thread: this waits on sec.gov, and on the event loop it froze the whole server.
+                filings = await asyncio.to_thread(
+                    self.client.get_company_filings,
                     ticker=ticker,
                     filing_types=filing_types,
                     limit=limit

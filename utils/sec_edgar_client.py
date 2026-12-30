@@ -15,6 +15,7 @@ Documentation: https://www.sec.gov/edgar/sec-api-documentation
 
 import aiohttp
 import asyncio
+import threading
 import re
 import time
 from typing import Dict, Any, List, Optional
@@ -43,6 +44,9 @@ class SECEdgarClient:
         self.cache = SECFilingCache()
         self.session: Optional[aiohttp.ClientSession] = None
         self.last_request_time = 0
+        # One lookup at a time: lookups run in worker threads, each with its own event loop, and they share
+        # self.session (bound to one loop) and the rate-limit clock.
+        self._lookup_lock = threading.Lock()
         self.min_request_interval = 0.15  # 150ms between requests = ~6.6 req/sec (well under 10 req/sec limit)
 
     async def _get_session(self) -> aiohttp.ClientSession:
@@ -72,6 +76,11 @@ class SECEdgarClient:
         self.last_request_time = time.time()
 
     def get_company_filings(self, ticker: str, filing_types: List[str], limit: int = 5) -> List[Dict[str, Any]]:
+        """See _get_company_filings; serialized (see _lookup_lock)."""
+        with self._lookup_lock:
+            return self._get_company_filings(ticker, filing_types, limit)
+
+    def _get_company_filings(self, ticker: str, filing_types: List[str], limit: int = 5) -> List[Dict[str, Any]]:
         """
         Get company filings (synchronous wrapper for async implementation).
 

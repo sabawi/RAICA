@@ -1089,7 +1089,8 @@ class FAISSDocumentStore:
                         embedding = np.array(raw, dtype=np.float32)
                         return embedding
                     else:
-                        logger.error(f"❌ Embedding generation failed: {response_data['status_code']}")
+                        logger.error(f"❌ Embedding generation failed: HTTP {response_data['status_code']} "
+                                     f"{response_data.get('error') or str(response_data.get('text'))[:200]}")
                         return None
 
                 except Exception as e:

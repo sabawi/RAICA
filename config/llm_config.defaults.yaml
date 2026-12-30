@@ -26,6 +26,7 @@ document_interrogator:
       api_key: ${OPENAI_API_KEY}
     timeout:
       embedding_request: 30
+      model_load: 120        # added to embedding_request when the provider is ollama: it loads the model on first use
       health_check: 10
     retry:
       max_attempts: 3
@@ -72,6 +73,7 @@ embeddings_api:
       base_url: http://127.0.0.1:11434
     timeout:
       embedding_request: 15
+      model_load: 120        # extra time for a call that has to load the model first (1.4s to 34s measured 2026-12-30)
 llm:
   fallback:
     auto_switch: true
@@ -1022,6 +1024,15 @@ charts:
   max_per_response: 10
   hard_cap_per_response: 30
   cache_ttl_seconds: 1800
+  newx_retry_seconds: 30     # after NewX cannot be reached, draw and upload nothing for this long, then try again
+  # Callers whose charts RAICA keeps and serves itself (GET /charts/media/<id>) instead of sending them to NewX.
+  # A caller names itself with "client" in the request. No name, or a name not listed here = NewX, as always.
+  hosted:
+    clients:
+    - agent-oo1
+    directory: .cache/hosted_charts     # relative to the RAICA folder
+    retention_hours: 168
+    max_files: 2000
   trend_categories:
     default: short_term
     long_term:
@@ -1051,6 +1062,7 @@ charts:
     subchart_priority_families:
     - sma
 stock_analyzer:
+  max_concurrent: 4          # tickers analyzed at the same time, for all requests together
   fetch_retries: 3
   fetch_backoff_seconds: 0.8
 user_tools:

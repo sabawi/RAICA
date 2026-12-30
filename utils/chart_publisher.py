@@ -1,5 +1,13 @@
 """
-Publish a generated chart PNG to NewX's /internal/chart-upload endpoint (Option B, Phase 3).
+Publish a generated chart and return the URL that goes in its [[chart:...]] marker.
+
+WHERE a chart goes depends on WHO asked (v1.0.0.364, set_chart_client):
+  • a caller that names itself (`"client": "<name>"` in the request) and is listed in
+    `charts.hosted.clients` → RAICA keeps the picture and serves it (utils/hosted_charts.py,
+    GET /charts/media/<id>). Nothing is sent to NewX.
+  • everyone else, including every NewX request (NewX sends no name) → NewX's upload, exactly as before.
+
+NewX: POST the PNG to its /internal/chart-upload endpoint (Option B, Phase 3).
 
 Config-driven + flag-gated (config/llm_config.yaml `charts:` block for enabled + upload URL; the shared
 secret is a .env secret, CHART_UPLOAD_SECRET, matching NewX). Never raises — returns None on any failure
@@ -24,6 +32,26 @@ import contextvars
 import requests
 
 logger = logging.getLogger(__name__)
+
+# The client name of the CURRENT request, when RAICA hosts its charts; None = charts go to NewX (default).
+_hosted_client: "contextvars.ContextVar" = contextvars.ContextVar("raica_chart_hosted_client", default=None)
+
+
+def set_chart_client(client, announce: bool = True) -> bool:
+    """Record who asked, once per request. True when RAICA hosts this caller's charts.
+
+    An absent or unlisted name changes nothing: those charts go to NewX as they always have."""
+    from utils import hosted_charts
+    name = client.strip() if isinstance(client, str) else ''
+    hosted = bool(name) and name in hosted_charts.clients()
+    _hosted_client.set(name if hosted else None)
+    if not announce:
+        return hosted
+    if hosted:
+        logger.info("🪪 caller %r: charts are hosted by RAICA (not sent to NewX)", name)
+    elif name:
+        logger.info("🪪 caller %r is not in charts.hosted.clients: charts use the default NewX path", name[:60])
+    return hosted
 
 
 def _charts_config():
@@ -52,9 +80,51 @@ def _charts_config():
 
 
 def charts_enabled() -> bool:
-    """True only when the feature is on AND both the endpoint URL and the shared secret are configured."""
+    """True when a chart made now has somewhere to go: the feature is on AND (RAICA hosts this caller's
+    charts, or NewX's endpoint URL and shared secret are both configured)."""
     enabled, url, secret, _ = _charts_config()
+    if _hosted_client.get():
+        return bool(enabled)
     return bool(enabled and url and secret)
+
+
+# --- NewX unreachable: stop drawing charts nobody can receive ----------------------------------------
+# 2026-12-30: NewX was down and one research request drew and tried to upload 142 charts. A failed upload
+# releases its budget slot, so the per-response caps never applied. When no connection can be opened at all
+# (an error answer, a slow one or one cut off half-way proves NewX is up) uploads pause for `charts.newx_retry_seconds`, then ONE is tried
+# again. The timestamp is what makes a second attempt inside the pause impossible.
+_down_lock = threading.Lock()
+_newx_down_until = {}   # upload url -> epoch when the next attempt is allowed
+
+
+def _newx_retry_seconds() -> float:
+    from utils.config_loader import config_loader
+    return float((config_loader.load_config().get('charts', {}) or {}).get('newx_retry_seconds') or 0)
+
+
+def _never_connected(e: Exception) -> bool:
+    """True when nothing was listening at the address, as opposed to NewX answering badly."""
+    from urllib3.exceptions import NewConnectionError
+    reason = getattr(e.args[0], 'reason', None) if e.args else None
+    return isinstance(e, requests.exceptions.ConnectTimeout) or isinstance(reason, NewConnectionError)
+
+
+def _newx_paused(url: str) -> bool:
+    with _down_lock:
+        return time.time() < _newx_down_until.get(url, 0)
+
+
+def _note_newx_unreachable(url: str) -> None:
+    pause = _newx_retry_seconds()
+    if pause <= 0:
+        return
+    with _down_lock:
+        _newx_down_until[url] = time.time() + pause
+    logger.warning("chart_publisher: NewX is unreachable; no chart is drawn or uploaded for %.0fs", pause)
+
+
+def _destination_paused() -> bool:
+    return not _hosted_client.get() and _newx_paused(_charts_config()[1])
 
 
 def chart_display_days(default: int = 126) -> int:
@@ -87,7 +157,7 @@ def _budget_cfg(min_default: int = 2, soft_default: int = 10, hard_default: int 
 
 # --- same-window URL cache (process-global, thread-safe) --------------------------------------------
 _cache_lock = threading.Lock()
-_url_cache = {}   # (TICKER, display_days) -> (url, expiry_epoch)
+_url_cache = {}   # (TICKER, display_days, variant, destination) -> (url, expiry_epoch)
 
 
 def _cache_get(key):
@@ -136,7 +206,10 @@ def get_or_publish_chart(ticker: str, display_days: int, render_fn, variant: str
     """
     if not charts_enabled():
         return None
-    key = (str(ticker).upper(), int(display_days), variant)
+    if _destination_paused():
+        return None
+    # The destination is part of the key: a NewX URL means nothing to a hosted caller, and the reverse.
+    key = (str(ticker).upper(), int(display_days), variant, 'hosted' if _hosted_client.get() else 'newx')
 
     # 1) cache hit → reuse, no render/upload, no budget spend
     hit = _cache_get(key)
@@ -182,11 +255,22 @@ def get_or_publish_chart(ticker: str, display_days: int, render_fn, variant: str
 
 
 def publish_chart(png_bytes, filename_hint: str = "chart", timeout: float = 15.0):
-    """POST the PNG to NewX; return the same-origin media URL it mints, or None (failure/disabled)."""
+    """Store the picture where the current caller can fetch it; return its URL, or None (failure/disabled).
+
+    A hosted caller's picture stays in RAICA; any other goes to NewX, which mints a same-origin media URL."""
     if not png_bytes:
         return None
     enabled, url, secret, verify_tls = _charts_config()
-    if not (enabled and url and secret):
+    if _hosted_client.get():
+        if not enabled:
+            return None
+        try:
+            from utils import hosted_charts
+            return hosted_charts.save(png_bytes)
+        except Exception as e:  # noqa: BLE001 — never break the caller
+            logger.warning(f"chart_publisher: could not host the chart: {type(e).__name__}: {e}")
+            return None
+    if not (enabled and url and secret) or _newx_paused(url):
         return None
     try:
         files = {'file': (f"{filename_hint}.png", io.BytesIO(png_bytes), 'image/png')}
@@ -197,4 +281,6 @@ def publish_chart(png_bytes, filename_hint: str = "chart", timeout: float = 15.0
         logger.warning(f"chart_publisher: upload failed HTTP {r.status_code}: {r.text[:120]}")
     except Exception as e:  # noqa: BLE001 — never break the caller
         logger.warning(f"chart_publisher: upload error: {e}")
+        if _never_connected(e):
+            _note_newx_unreachable(url)
     return None

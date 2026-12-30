@@ -220,7 +220,7 @@ except ImportError as e:
 # FastAPI imports
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import uvicorn
@@ -371,6 +371,10 @@ class OpenAIChatRequest(BaseModel):
     # — so a multi-user-platform bot can't be abused to email arbitrary people. For restricted clients
     # (those sending allowed_tools) this is REQUIRED to email; if absent, RAICA refuses (fail-closed).
     delivery_recipient: Optional[str] = Field(default=None, description="Locked delivery recipient (overrides prompt-specified recipients)")
+    # Who is asking (v1.0.0.364). It only decides where this request's charts are kept: a name listed in
+    # charts.hosted.clients gets charts served by RAICA itself; no name (NewX sends none) = NewX, as always.
+    # It grants nothing: tools and delivery are still governed by the fields above.
+    client: Optional[str] = Field(default=None, description="Caller name, e.g. agent-oo1 (selects where its charts are kept)")
 
     class Config:
         extra = "ignore"  # Ignore all other fields for security
@@ -10173,6 +10177,12 @@ async def llama_stream(request: Request):
         _delivery_lock_ctx.set((_rh_auth.recipient_locked, _rh_auth.locked_recipient))
     except Exception as _e_rhlock:
         logger.warning(f"🔒 delivery-lock context init (handler) skipped: {_e_rhlock}")
+    # Who asked decides where this request's charts are kept. Set here for the same reason as the lock above.
+    try:
+        from utils.chart_publisher import set_chart_client
+        set_chart_client(data.get('client'))
+    except Exception as _e_client:
+        logger.warning(f"🪪 caller identification failed, charts use the default NewX path: {_e_client}")
 
     # Extract parameters with defaults (exactly like Flask version)
     user_prompt = data['prompt']  # Use direct access like original for required field
@@ -10413,10 +10423,11 @@ async def llama_stream(request: Request):
         # Start a fresh per-response chart budget so the max_per_response cap counts from zero for THIS
         # response (set before any tool dispatch so gathered tool calls share one budget). No-op if charts off.
         try:
-            from utils.chart_publisher import reset_response_charts
+            from utils.chart_publisher import reset_response_charts, set_chart_client
             reset_response_charts()
-        except Exception:
-            pass
+            set_chart_client(data.get('client'), announce=False)   # again: this body can run in another context
+        except Exception as _e_charts:
+            logger.warning(f"🖼️ per-response chart setup failed: {type(_e_charts).__name__}: {_e_charts}")
         try:
             # 🔧 VARIABLE SCOPE FIX: Initialize variables at function scope
             nonlocal image_exists  # Access outer scope image_exists variable
@@ -13567,6 +13578,15 @@ async def health_check():
         "tools_available": TOOLS_AVAILABLE
     }
 
+@app.get("/charts/media/{name}")
+def hosted_chart(name: str):
+    """A chart RAICA keeps for a caller that is not NewX (utils/hosted_charts.py)."""
+    from utils import hosted_charts
+    path = hosted_charts.path_for(name)
+    if path is None:
+        raise HTTPException(status_code=404, detail="no such chart (it may have passed its retention time)")
+    return FileResponse(path)
+
 # ==============================================================================
 # LLM ADMIN API (/admin/llm/*) — utils/llm_admin.py; NewX docs/DESIGN_ai_service_admin.md §5.
 # Every call needs X-RAICA-Admin-Token == RAICA_ADMIN_TOKEN (.env); without a configured token the API is off.
@@ -14343,22 +14363,22 @@ async def openai_chat_completions(request: OpenAIChatRequest):
         enhanced_prompt = conversation_context + user_prompt if is_followup else user_prompt
         
         if is_streaming:
-            return await openai_streaming_response(enhanced_prompt, request.model, conversation_id, images, allowed_tools=request.allowed_tools, deep_research=request.deep_research, allow_delivery=request.allow_delivery, delivery_recipient=request.delivery_recipient)
+            return await openai_streaming_response(enhanced_prompt, request.model, conversation_id, images, allowed_tools=request.allowed_tools, deep_research=request.deep_research, allow_delivery=request.allow_delivery, delivery_recipient=request.delivery_recipient, client=request.client)
         else:
-            return await openai_non_streaming_response(enhanced_prompt, request.model, conversation_id, images, allowed_tools=request.allowed_tools, deep_research=request.deep_research, allow_delivery=request.allow_delivery, delivery_recipient=request.delivery_recipient)
+            return await openai_non_streaming_response(enhanced_prompt, request.model, conversation_id, images, allowed_tools=request.allowed_tools, deep_research=request.deep_research, allow_delivery=request.allow_delivery, delivery_recipient=request.delivery_recipient, client=request.client)
         
     except Exception as e:
         logger.error(f"🚨 OpenAI compatibility error: {str(e)}")
         logger.error(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
 
-async def openai_non_streaming_response(user_prompt: str, model: str, conversation_id: str, images: list = None, allowed_tools: list = None, deep_research: bool = None, allow_delivery: bool = None, delivery_recipient: str = None):
+async def openai_non_streaming_response(user_prompt: str, model: str, conversation_id: str, images: list = None, allowed_tools: list = None, deep_research: bool = None, allow_delivery: bool = None, delivery_recipient: str = None, client: str = None):
     """Handle non-streaming OpenAI response with proper format"""
     try:
         logger.info(f"🔒 OpenAI Non-streaming Response - falling back to streaming with collect")
 
         # For non-streaming, we'll use streaming mode and collect all chunks
-        streaming_response = await openai_streaming_response(user_prompt, model, conversation_id, images, allowed_tools=allowed_tools, deep_research=deep_research, allow_delivery=allow_delivery, delivery_recipient=delivery_recipient)
+        streaming_response = await openai_streaming_response(user_prompt, model, conversation_id, images, allowed_tools=allowed_tools, deep_research=deep_research, allow_delivery=allow_delivery, delivery_recipient=delivery_recipient, client=client)
         
         # Collect all streaming content
         response_content = ""
@@ -14793,7 +14813,7 @@ def _format_conversation_for_markdown(messages: list) -> str:
 
 # ALL PDF FORMATTING FUNCTIONS REMOVED - PDF PROCESSING COMPLETELY DISABLED
 
-async def openai_streaming_response(user_prompt: str, model: str, conversation_id: str, images: list = None, allowed_tools: list = None, deep_research: bool = None, allow_delivery: bool = None, delivery_recipient: str = None):
+async def openai_streaming_response(user_prompt: str, model: str, conversation_id: str, images: list = None, allowed_tools: list = None, deep_research: bool = None, allow_delivery: bool = None, delivery_recipient: str = None, client: str = None):
     """Handle streaming OpenAI response with proper format - simplified implementation"""
     try:
         logger.info(f"🔒 OpenAI Streaming Response requested")
@@ -14856,6 +14876,8 @@ async def openai_streaming_response(user_prompt: str, model: str, conversation_i
             if delivery_recipient:
                 native_request_data["delivery_recipient"] = delivery_recipient
                 logger.info(f"📦 Locked delivery recipient forwarded to pipeline: {delivery_recipient}")
+            if client is not None:
+                native_request_data["client"] = client
 
             # Choose routing method based on feature flag
             if ServerConfig.USE_DIRECT_FUNCTION_CALLS:

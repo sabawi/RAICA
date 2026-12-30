@@ -277,6 +277,15 @@ citation_grounding:
 
 ---
 
+## 9b. Links cited without their query string (SI-130, v1.0.0.364)
+
+The writer often drops a link's `?…` part. Search returned `…/story.html?fr=sycsrp_catchall`, the report cited
+`…/story.html`, and grounding stripped seven real sources as fabricated. `restore_evidence_urls()` now runs first: a
+link cited with no query whose address matches exactly ONE gathered URL apart from the query is replaced by that URL.
+A cited query that differs, or several candidates, is left for `ground_citations` to judge as before.
+
+---
+
 ## 10. Why this is safe to attempt on the core
 - Additive + flagged + shadow-first: today's behavior is the default until each phase is measured.
 - Re-uses existing primitives (`source_num`, Layer-3 verifier, `_evidence_document`), no new deps.

@@ -11,7 +11,63 @@ Priority: **P1** act now · **P2** investigate soon · **P3** watch / low-impact
 
 ## Open
 
-*(None open at `1.0.0.363`.)*
+### SI-134 — Picture analysis and e-mail sending still hold up the whole server — OPEN, P2
+- **Seen (2026-12-30, sweep after SI-133, by reading the code; not measured):** `user_tools/image_to_text.py` waits for the
+  vision model directly on the event loop, so every other request waits with it. It cannot simply move to a worker
+  thread: its time limit uses `signal.SIGALRM`, which Python allows only in the main thread. `secure_email_sender.py`
+  calls `smtplib` and `sendmail` the same way.
+- **Not changed in 1.0.0.364** because NewX's picture replies use this tool and the owner asked for the NewX side to
+  stay as it is. **Fix:** give the Ollama client the time limit instead of SIGALRM, then `asyncio.to_thread`.
+- **Evidence to gather:** time a second request while a picture is being analyzed.
+
+### SI-135 — The unit suite calls real providers — OPEN, P2
+- **Seen (2026-12-30):** three tests in `tests/unit/test_config_convert_command.py` (`test_revert_*`) make 12 real model
+  calls each on the Ollama account shared with production. `test_faiss_id_mapped_index.py` and
+  `test_watcher_reindex_guard.py` call OpenAI embeddings, `test_dataset_time_resolution.py` the World Bank.
+- **Fix:** stub the provider in those tests, and refuse outside connections for `tests/unit` in a conftest.
+
+### SI-136 — A research source that timed out is counted as gathered evidence — OPEN, P3
+- **Seen (2026-12-30, `research/engine.py` `_safe_dispatch`):** a source that times out returns a placeholder text, and the
+  round counts it. The first report said "36 gathered" with 13 of them empty. SI-133 removes the usual reason for the
+  timeouts, not the counting.
+
+### SI-137 — The answer checker reports a missing chart tool although the charts were made — OPEN, P3
+- **Seen (2026-12-30 11:12:55, first live Agent-oo1 chart request on 1.0.0.364):** `ARBITRATOR DETECTED MISSING TOOLS:
+  ['chart_generator']`. No such tool exists; the stock analyzer had drawn the four charts, and all four were delivered.
+- **Effect here:** none. The correction step answered "Invalid task_index 2 for task_id 3" and retried nothing.
+- **Evidence to gather:** what the checker is shown of a tool's result (does it see the chart markers?), and whether the
+  "Invalid task_index" line means that a tool that really is missing is never retried either.
+
+### SI-129 — Charts for Agent-oo1 were sent to NewX — RESOLVED 1.0.0.364 (owner to confirm)
+- **Seen (2026-12-30, reported by the owner):** RAICA could not tell its callers apart, so charts for a report Agent-oo1
+  asked for were uploaded to NewX, and Agent-oo1 received none.
+- **Resolved:** a request may name its caller (`client`); names in `charts.hosted.clients` get charts stored and served by
+  RAICA. All other requests use the NewX upload exactly as before. Verified with both kinds of request at the same time.
+
+### SI-130 — Real citations removed as fabricated when the query string was dropped — RESOLVED 1.0.0.364 (owner to confirm)
+- **Seen (2026-12-30):** 7 links stripped from one report. Search returned them with `?fr=sycsrp_catchall`, the report cited
+  them without it. The 6 links named in the log all open the right article; made-up links on the same site return 404.
+- **Resolved:** `restore_evidence_urls()` puts the gathered address back when exactly one gathered link matches.
+
+### SI-131 — Local embeddings failed for a week, with an empty error message — RESOLVED 1.0.0.364 (owner to confirm)
+- **Seen (2026-12-22 21:34 to 2026-12-30 10:09):** 641 failures logged as "provider HTTP 0: ". Ollama's journal shows each load
+  aborted at 15-16 s while "warming up the model". The one load that was allowed to finish took 33.9 s; the next, after
+  an unload, 1.4 s.
+- **Cause:** the limit was shorter than the load, and an aborted load starts from zero. **Suspected, not proven:** the slow
+  first load is a one-time compile for the graphics card after Ollama was updated on 12-22 (its cache is not readable).
+- **Resolved:** a separate allowance for loading (`timeout.model_load`), and the real reason in the log. The 34 s load
+  itself could not be repeated; the limit is tested against a slow stand-in server.
+
+### SI-132 — 142 charts drawn and uploaded to a NewX that was not running — RESOLVED 1.0.0.364 (owner to confirm)
+- **Seen (2026-12-30):** a failed upload gives its place in the chart limit back, so the limit of 30 never applied.
+- **Resolved:** when no connection can be opened, charts pause for `charts.newx_retry_seconds`, then one is tried.
+
+### SI-133 — Analyzing stocks froze the whole server — RESOLVED 1.0.0.364 (owner to confirm)
+- **Seen (2026-12-30):** no other log line for 171 s and 223 s while 20 tickers were analyzed one after another on the event
+  loop. Research sources timed out without being tried, and both reports ended after one round.
+- **Resolved:** worker threads, 4 tickers at a time. 20 real tickers: 70 s, longest pause 0.26 s, each report about its own
+  company. The same fix for the citation link check, SEC filings and chart programs. A full research report has not been
+  rerun.
 
 ### SI-128 — Parenthesized URLs (Wikipedia disambiguation, Elsevier/Lancet DOIs) clipped in evidence extraction and Markdown citation grounding — RESOLVED 1.0.0.363
 - **Seen (2026-12-16, live local DRs & code audit):** URLs containing balanced parentheses such as

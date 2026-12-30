@@ -5,6 +5,9 @@ This tool provides both current stock data AND comprehensive analysis in one cal
 
 import os
 import asyncio
+import concurrent.futures
+import contextvars
+import threading
 import requests
 from typing import Dict, Any, Optional, List
 from datetime import datetime, timedelta
@@ -22,6 +25,57 @@ try:
     from .base_user_tool import BaseUserTool
 except ImportError:
     from base_user_tool import BaseUserTool
+
+
+class _VenvTzdata:
+    """Point PYTHONTZPATH at the venv's tzdata while ANY ticker is being fetched.
+
+    The variable belongs to the whole process and tickers now run in parallel, so the first one in sets it
+    and the last one out restores it. With each ticker saving and restoring on its own, one that started
+    while another was running saved the CHANGED value and "restored" it for good."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._users = 0
+        self._original = None
+
+    def enter(self):
+        import zoneinfo
+        from utils.platform import EnvironmentManager
+        with self._lock:
+            self._users += 1            # counted first: leave() runs even when the set-up below raises
+            if self._users == 1:
+                self._original = os.environ.get('PYTHONTZPATH')
+                EnvironmentManager.setup_tzdata_path()
+                zoneinfo.reset_tzpath()
+
+    def leave(self):
+        import zoneinfo
+        with self._lock:
+            self._users -= 1
+            if self._users == 0:
+                if self._original is None:
+                    os.environ.pop('PYTHONTZPATH', None)
+                else:
+                    os.environ['PYTHONTZPATH'] = self._original
+                zoneinfo.reset_tzpath()
+
+
+_tzdata_from_venv = _VenvTzdata()
+
+_pool = None
+_pool_lock = threading.Lock()
+
+
+def _worker_pool() -> concurrent.futures.ThreadPoolExecutor:
+    """The threads that analyze tickers: `stock_analyzer.max_concurrent` of them, shared by all requests."""
+    global _pool
+    with _pool_lock:
+        if _pool is None:
+            from utils.config_loader import config_loader
+            size = int(config_loader.load_config()['stock_analyzer']['max_concurrent'])
+            _pool = concurrent.futures.ThreadPoolExecutor(max_workers=size, thread_name_prefix='stock-analyzer')
+        return _pool
 
 
 def ddgs_working_backends() -> str:
@@ -212,19 +266,11 @@ class ComprehensiveStockAnalyzerTool(BaseUserTool):
 
     def _get_real_time_data(self, ticker: str) -> Dict[str, Any]:
         """Get real-time stock data using yfinance"""
-        import zoneinfo
         import logging
         logger = logging.getLogger(__name__)
 
-        # Import shared timezone setup utility
-        from utils.platform import EnvironmentManager
-
-        original_tzpath = os.environ.get('PYTHONTZPATH')
         try:
-            # Force yfinance to use the tzdata package from the venv
-            EnvironmentManager.setup_tzdata_path()
-            zoneinfo.reset_tzpath()
-            logger.info(f"👀 New zoneinfo.TZPATH: {zoneinfo.TZPATH}")
+            _tzdata_from_venv.enter()
             # v1.0.0.172 — transient Yahoo Finance errors (e.g. quoteSummary "Internal Server Error /
             # Server caught an exception") intermittently hit ONE ticker's .info while the others
             # succeed; with no retry a single blip fails the whole ticker (no data/DCF/chart — the AVGO
@@ -285,15 +331,7 @@ class ComprehensiveStockAnalyzerTool(BaseUserTool):
         except Exception as e:
             return {"error": f"Failed to fetch data: {str(e)}"}
         finally:
-            # Restore the original PYTHONTZPATH
-            if original_tzpath is None:
-                if 'PYTHONTZPATH' in os.environ:
-                    del os.environ['PYTHONTZPATH']
-            else:
-                os.environ['PYTHONTZPATH'] = original_tzpath
-            zoneinfo.reset_tzpath()
-            logger.info(f"👀 Restored PYTHONTZPATH to: {os.environ.get('PYTHONTZPATH')}")
-            logger.info(f"👀 Restored zoneinfo.TZPATH: {zoneinfo.TZPATH}")
+            _tzdata_from_venv.leave()
     
     def _format_dividend_yield(self, data) -> str:
         """Format dividend yield authoritatively.
@@ -682,7 +720,17 @@ class ComprehensiveStockAnalyzerTool(BaseUserTool):
         """
     
     async def execute(self, **kwargs) -> Dict[str, Any]:
-        """Fetch raw financial data for the specified ticker"""
+        """Fetch raw financial data for the specified ticker.
+
+        The work is blocking (Yahoo, web search, chart drawing) and takes ~12s a ticker, so it runs in worker
+        threads. On the event loop it froze the WHOLE server: on 2026-12-30 twenty tickers in a row left every
+        other request and research source waiting for 223 seconds. `stock_analyzer.max_concurrent` bounds how
+        many tickers run at once. The context is copied so the caller's chart budget and destination apply."""
+        context = contextvars.copy_context()
+        return await asyncio.get_running_loop().run_in_executor(
+            _worker_pool(), lambda: context.run(self._execute_blocking, **kwargs))
+
+    def _execute_blocking(self, **kwargs) -> Dict[str, Any]:
         try:
             ticker = kwargs.get("ticker", "").upper().strip()
             detailed = kwargs.get("detailed", False)
@@ -837,7 +885,7 @@ class ComprehensiveStockAnalyzerTool(BaseUserTool):
                                 "past daily prices. Do NOT state any of those as fact; if needed, say the data "
                                 "isn't available. Labelled forward-looking opinion is fine; invented history is not.")
                             # v1.0.0.170/.171 — inline chart card (Option B Phase 3, flag-gated): generate the
-                            # main technical chart, upload it to NewX, and PREPEND a [[chart:...]] marker so the
+                            # main technical chart, publish it (to NewX, or RAICA's own store for a caller it hosts), and PREPEND a [[chart:...]] marker so the
                             # synthesis can place it in the technical section. get_or_publish_chart adds a
                             # same-window cache + per-response cap (deferred render → a cache hit skips it).
                             # Fully graceful — any failure (disabled / capped / gen / upload) → no marker.

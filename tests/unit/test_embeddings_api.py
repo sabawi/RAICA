@@ -21,11 +21,11 @@ BASE_CFG = {
     'embeddings_api': {'enabled': True, 'max_inputs': 3, 'max_chars_per_input': 20,
                        'local': {'provider': 'ollama', 'model_name': 'all-minilm', 'dimension': 4,
                                  'service': {'base_url': 'http://127.0.0.1:11434'},
-                                 'timeout': {'embedding_request': 5}}},
+                                 'timeout': {'embedding_request': 5, 'model_load': 60}}},
     'document_interrogator': {'embedding': {
         'provider': 'openai', 'model_name': 'text-embedding-3-small', 'dimension': 4,
         'service': {'base_url': 'https://provider.invalid/v1', 'api_key': 'k-123'},
-        'timeout': {'embedding_request': 5}}},
+        'timeout': {'embedding_request': 5, 'model_load': 60}}},
 }
 
 
@@ -170,3 +170,61 @@ def test_local_profile_calls_the_on_box_daemon():
     assert vecs == [[0.1, 0.2, 0.3, 0.4]]
     assert p.call_args.args[0] == 'http://127.0.0.1:11434/api/embed'
     assert p.call_args.kwargs['json'] == {'model': 'all-minilm', 'input': ['a query'], 'truncate': True}
+
+
+# ── SI-131: the first call after Ollama unloaded the model ──
+def test_an_ollama_call_leaves_time_to_load_the_model():
+    """2026-12-22 to 12-30: loading took 34s, RAICA hung up at 15s, Ollama dropped the load, and every retry
+    began again. No local embedding succeeded for a week."""
+    assert _cfg(profile='local')['timeout'] == 65
+    assert _cfg()['timeout'] == 5                       # a hosted provider has nothing to load
+
+
+def test_a_missing_load_allowance_is_a_config_error():
+    with pytest.raises(E.EmbeddingsConfigError):
+        _cfg(lambda c: c['embeddings_api']['local']['timeout'].pop('model_load'), profile='local')
+
+
+@pytest.mark.parametrize('seconds,succeeds', [(5, True), (0.3, False)])
+def test_a_slow_first_answer_succeeds_or_says_why(seconds, succeeds):
+    """Through the real HTTP client, against a local server that answers after 1s. The failure used to be
+    logged as "provider HTTP 0: " with nothing after it, 641 times."""
+    import http.server
+    import threading
+    import time
+
+    class Slow(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            time.sleep(1)
+            data = json.dumps({'embeddings': [[0.5] * 4]}).encode()
+            try:
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except OSError:
+                pass
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Slow)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    c = dict(_cfg(profile='local'), base_url='http://127.0.0.1:%d' % server.server_port, timeout=seconds)
+
+    async def call():
+        import http_pool_manager
+        try:
+            return await E.embed_texts(['a'], c)
+        finally:
+            await http_pool_manager.cleanup_http_pool()
+    try:
+        if succeeds:
+            assert _run(call())[0] == [[0.5] * 4]
+        else:
+            with pytest.raises(E.EmbeddingsProviderError) as ei:
+                _run(call())
+            assert 'did not answer' in str(ei.value) and 'Timeout' in str(ei.value), str(ei.value)
+    finally:
+        server.shutdown()
+        server.server_close()

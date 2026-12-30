@@ -30,6 +30,14 @@ class EmbeddingsProviderError(RuntimeError):
     """The provider failed or answered with something unusable."""
 
 
+def _failure(r: Dict[str, Any]) -> str:
+    """Why a provider call failed. status_code 0 = no HTTP answer at all: the reason is in `error`, and the
+    empty `text` used to be logged instead ("provider HTTP 0: ", 641 times from 2026-12-22 to 12-30)."""
+    if not r.get('status_code'):
+        return 'provider did not answer: %s' % (r.get('error') or 'unknown error')
+    return 'provider HTTP %s: %s' % (r['status_code'], str(r.get('text'))[:200])
+
+
 def _req(d: Dict[str, Any], path: str) -> Any:
     cur: Any = d
     for part in path.split('.'):
@@ -69,7 +77,12 @@ def load_embeddings_api_config(profile: str = None) -> Dict[str, Any]:
         'base_url': str(_req(emb, 'service.base_url')).rstrip('/'),
         'timeout': float(_req(emb, 'timeout.embedding_request')),
     }
-    if out['provider'] != 'ollama':
+    if out['provider'] == 'ollama':
+        # Ollama loads the model on first use and ABANDONS the load when the caller hangs up, so a limit
+        # shorter than the load fails for ever: each retry starts it again (2026-12-22 to 12-30: a 34s
+        # load against a 15s limit, no local embedding for a week). The load gets its own allowance.
+        out['timeout'] += float(_req(emb, 'timeout.model_load'))
+    else:
         out['api_key'] = str(_req(emb, 'service.api_key'))
         if out['api_key'].startswith('${'):
             raise EmbeddingsConfigError('llm_config.yaml: service.api_key references an unset '
@@ -128,8 +141,7 @@ async def embed_texts(texts: List[str], cfg: Dict[str, Any]) -> Tuple[List[List[
                               json={'model': cfg['model'], 'input': texts, 'truncate': True},
                               timeout=cfg['timeout'])
         if r.get('status_code') != 200:
-            raise EmbeddingsProviderError('provider HTTP %s: %s'
-                                          % (r.get('status_code'), str(r.get('text'))[:200]))
+            raise EmbeddingsProviderError(_failure(r))
         try:
             body = json.loads(r['text'])
             vectors = [[float(x) for x in v] for v in body['embeddings']]
@@ -143,8 +155,7 @@ async def embed_texts(texts: List[str], cfg: Dict[str, Any]) -> Tuple[List[List[
                               headers={'Authorization': 'Bearer ' + cfg['api_key']},
                               timeout=cfg['timeout'])
         if r.get('status_code') != 200:
-            raise EmbeddingsProviderError('provider HTTP %s: %s'
-                                          % (r.get('status_code'), str(r.get('text'))[:200]))
+            raise EmbeddingsProviderError(_failure(r))
         try:
             body = json.loads(r['text'])
             rows = sorted(body['data'], key=lambda d: d['index'])
